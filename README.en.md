@@ -2,21 +2,29 @@
 
 Chinese version: [README.md](/Users/cpd/my_code/AI_code/PaxosAndMultiPaxos/README.md:1)
 
-This project contains two educational consensus implementations written in Go:
+This repository contains two educational consensus implementations written in Go:
 
 - single-value `Paxos`
 - log-based `Multi-Paxos`
 
-The goal is to keep the code small and readable while still showing the core algorithm flow clearly.
+It is no longer just a minimal algorithm walkthrough. In addition to the basic consensus path, the project now includes:
 
-This is not a production-ready distributed system. The current code has been refactored into a `goroutine + channel` message-driven model, where nodes keep state inside actor-style event loops; however, it still does not include real networking, disk persistence, crash recovery, election timeouts, or a full replicated state machine framework.
+- actor-style node implementations built with `goroutine + channel`
+- a pluggable `Transport` abstraction
+- in-process, fault-injecting, and simulated-network transports
+- persistent state for acceptors, clusters, and replicas
+- leader timeout, retry, backoff, heartbeat, and lease handling
+- ordered replica apply to a state machine
+- tests for partitions, restarts, log recovery, and leader conflicts
+
+This is still not a production-grade distributed system, but it is now a fairly complete teaching and experimentation codebase.
 
 ## Contents
 
-- `paxos/`: single-value Paxos implementation
-- `multipaxos/`: Multi-Paxos implementation
-- `cmd/`: runnable demo programs
-- `go.mod`: Go module definition
+- `paxos/`: single-value Paxos
+- `multipaxos/`: Multi-Paxos, replicas, and state machine apply
+- `simnet/`: simulated network layer with delay, drop, reorder, and partition controls
+- `cmd/`: runnable demos
 
 ## Directory Layout
 
@@ -30,14 +38,20 @@ This is not a production-ready distributed system. The current code has been ref
 ├── go.mod
 ├── README.md
 ├── README.en.md
+├── multipaxos
+│   ├── README.md
+│   ├── faulty_transport.go
+│   ├── multipaxos.go
+│   ├── multipaxos_test.go
+│   └── network_transport.go
 ├── paxos
 │   ├── README.md
+│   ├── faulty_transport.go
+│   ├── network_transport.go
 │   ├── paxos.go
 │   └── paxos_test.go
-└── multipaxos
-    ├── README.md
-    ├── multipaxos.go
-    └── multipaxos_test.go
+└── simnet
+    └── network.go
 ```
 
 ## Paxos vs. Multi-Paxos
@@ -48,60 +62,149 @@ The `paxos` package implements single-decree Paxos.
 
 Characteristics:
 
-- reaches consensus on one value
-- each proposal goes through a full `Prepare + Accept` round
-- best suited for understanding the core Paxos safety rules
+- reaches consensus on exactly one value
+- every proposal runs a full `Prepare + Accept` round
+- best suited for explaining Paxos safety rules
 
-Main entry point:
+Main entry points:
 
-- `Proposer.Run(...)`: [paxos/paxos.go](/Users/cpd/my_code/AI_code/PaxosAndMultiPaxos/paxos/paxos.go:236)
+- `Proposer.Run(...)`
+- `Proposer.RunWithTransport(...)`
 
 ### Multi-Paxos
 
-The `multipaxos` package implements a simplified Multi-Paxos model.
+The `multipaxos` package implements a simplified Multi-Paxos with a stable leader.
 
 Characteristics:
 
 - reaches consensus across multiple ordered log slots
-- once a leader wins an initial `Prepare`, later slots can reuse the same active proposal
-- extends single-value Paxos into a replicated log setting
+- once a leader completes one `Prepare`, later slots can reuse the active proposal
+- adds `Cluster`, `Replica`, and `StateMachine` to model replicated log apply
 
 Main entry points:
 
-- `Leader.Prepare(...)`: [multipaxos/multipaxos.go](/Users/cpd/my_code/AI_code/PaxosAndMultiPaxos/multipaxos/multipaxos.go:289)
-- `Leader.Propose(...)`: [multipaxos/multipaxos.go](/Users/cpd/my_code/AI_code/PaxosAndMultiPaxos/multipaxos/multipaxos.go:315)
+- `Leader.Prepare(...)`
+- `Leader.PrepareWithTransport(...)`
+- `Leader.Propose(...)`
+- `Leader.ProposeWithTransport(...)`
+- `Leader.StartHeartbeats(...)`
 
-## Design Scope
+## Current Capabilities
 
-To keep the main flow obvious, the current implementation intentionally simplifies several areas:
+### Shared capabilities
 
-- node state is processed serially with `goroutine + channel`, but there is no real transport layer
-- all message exchange stays inside one process, with no latency, loss, reordering, or partition simulation
-- no automatic retries after proposal conflicts
-- no crash recovery or persistence
-- no membership changes
+- actor-style nodes with state serialized inside background goroutines
+- an explicit `Transport` interface that decouples protocol logic from direct calls
+- fault injection for drops, disconnects, and fixed delays
+- a simulated network with latency, drop, reordering, partition, and recovery controls
+- persistence for critical protocol state
+- tests that cover failures, recovery, and contention, not just happy paths
 
-This makes the project suitable for:
+### Paxos
 
-- learning Paxos and Multi-Paxos
-- interviews or teaching demos
-- serving as a base for future RPC or pluggable transport versions
+`paxos` currently includes:
+
+- `Proposer`
+- `Acceptor`
+- `Learner`
+- `RetryConfig` for timeout, retry, and backoff
+- `FaultInjectingTransport`
+- `NetworkTransport`
+- persistent `Acceptor`
+
+Typical flow:
+
+1. `Proposer` sends `Prepare`
+2. it gathers a promise quorum
+3. it selects the highest previously accepted value, if any
+4. it sends `Accept`
+5. once an accept quorum is reached, `Learner` records the chosen value
+
+### Multi-Paxos
+
+`multipaxos` currently includes:
+
+- `Leader`
+- `Acceptor`
+- `Cluster`
+- `Replica`
+- `StateMachine`
+- `RetryConfig`
+- `LeaseConfig`
+- `FaultInjectingTransport`
+- `NetworkTransport`
+- persistent `Acceptor`
+- persistent `Cluster`
+- persistent `Replica`
+
+Additional features:
+
+- leader lease and heartbeat renewal
+- automatic re-prepare after lease expiry
+- chosen log recording and recovery
+- ordered replica apply by slot
+- historical log catch-up for late-joining replicas
+
+## Transport Layer
+
+The repository currently provides three transport styles:
+
+- `InProcessTransport`
+  - best for direct in-process execution and straightforward unit tests
+- `FaultInjectingTransport`
+  - best for quorum-failure, timeout, retry, and partial connectivity scenarios
+- `NetworkTransport`
+  - routes messages through `simnet.Network` and is best for partitions, recovery, delay, and reordering tests
+
+`simnet.Network` currently supports:
+
+- a global default delay
+- per-link delay
+- per-link drop
+- per-link partition
+- bidirectional partition and heal helpers
+- whole-node disconnect and reconnect
+- simple packet reordering
+
+## Persistence Scope
+
+### Paxos
+
+- `Acceptor` persists:
+  - `promised`
+  - `accepted`
+
+### Multi-Paxos
+
+- `Acceptor` persists:
+  - leader-level promise state
+  - per-slot promised / accepted state
+- `Cluster` persists:
+  - the chosen log
+- `Replica` persists:
+  - learned entries
+  - `commitIndex`
+  - applied command history
 
 ## Quick Start
 
 ### Requirements
 
-- Go 1.22 or newer
+- Go 1.22+
 
 ### Run Tests
 
-From the project root:
+From the repository root:
 
 ```bash
 GOCACHE=$(pwd)/.gocache go test ./...
 ```
 
-If your environment does not allow writing to the default Go cache directory, this keeps the cache inside the project workspace.
+For more verbose test logs:
+
+```bash
+GOCACHE=$(pwd)/.gocache go test -v ./paxos ./multipaxos
+```
 
 ### Run the Demos
 
@@ -186,69 +289,28 @@ leader state: leader(leader-1, proposal=1/leader-1)
   slot=2 proposal=1/leader-1 command=set y=2
 ```
 
-## Code Overview
-
-### Single-Value Paxos
-
-The `paxos` package contains three core roles:
-
-- `Proposer`
-- `Acceptor`
-- `Learner`
-
-Implementation style:
-
-- `Acceptor` and `Learner` each run inside their own goroutine
-- callers interact with them by sending `Prepare`, `Accept`, and `Learn` messages over channels
-- `Proposer` fans out requests concurrently and counts quorum replies
-
-Execution flow:
-
-1. `Proposer` sends `Prepare`
-2. a quorum of `Acceptor`s returns promises
-3. `Proposer` decides the actual value to carry based on any previously accepted value
-4. `Proposer` sends `Accept`
-5. once a quorum accepts, `Learner` records the chosen value
-
-For more detail, see:
-
-- [paxos/README.md](/Users/cpd/my_code/AI_code/PaxosAndMultiPaxos/paxos/README.md:1)
-
-### Multi-Paxos
-
-The `multipaxos` package adds log slots and a stable leader.
-
-Implementation style:
-
-- `Acceptor` processes per-slot state through a goroutine-backed inbox
-- `Cluster` also uses a message loop to maintain the chosen log
-- `Leader` concurrently sends prepare, accept, and accepted-state queries to acceptors and then aggregates quorum results
-
-Execution flow:
-
-1. `Leader` performs one initial `Prepare` against a quorum
-2. the leader enters the `Prepared` state
-3. for later slots, the leader directly sends `Accept`
-4. each slot becomes chosen once accepted by a quorum and is recorded in the log
-
-For more detail, see:
-
-- [multipaxos/README.md](/Users/cpd/my_code/AI_code/PaxosAndMultiPaxos/multipaxos/README.md:1)
-
-## Minimal Examples
+## Minimal Usage
 
 ### Paxos
 
 ```go
 acceptors := []*paxos.Acceptor{
-	{ID: "a1"},
-	{ID: "a2"},
-	{ID: "a3"},
+	paxos.NewAcceptor("a1"),
+	paxos.NewAcceptor("a2"),
+	paxos.NewAcceptor("a3"),
 }
-learner := &paxos.Learner{}
+learner := paxos.NewLearner()
 proposer := paxos.NewProposer("p1")
 
 id, value, ok := proposer.Run(acceptors, learner, "set x=1")
+fmt.Println(id, value, ok)
+```
+
+To inject faults or network behavior, switch to an explicit transport:
+
+```go
+transport := paxos.NewFaultInjectingTransport()
+id, value, ok := proposer.RunWithTransport(acceptors, learner, "set x=1", transport)
 fmt.Println(id, value, ok)
 ```
 
@@ -258,20 +320,55 @@ fmt.Println(id, value, ok)
 cluster := multipaxos.NewCluster("a1", "a2", "a3")
 leader := multipaxos.NewLeader("leader-1")
 
+if !leader.Prepare(cluster) {
+	panic("prepare failed")
+}
+
 entry1, ok1 := leader.Propose(cluster, 1, "set x=1")
 entry2, ok2 := leader.Propose(cluster, 2, "set y=2")
-
 fmt.Println(entry1, ok1)
 fmt.Println(entry2, ok2)
-fmt.Println(cluster.Log())
 ```
 
-## Suggested Extensions
+To add replicas and state machine apply:
 
-If you want to evolve this project toward a more realistic system, a reasonable sequence is:
+```go
+cluster := multipaxos.NewCluster("a1", "a2", "a3")
+stateMachine := multipaxos.NewSliceStateMachine()
+replica := multipaxos.NewReplica("r1", stateMachine)
+cluster.AddReplica(replica)
+```
 
-1. introduce an explicit `Transport` layer instead of the current in-process channel wiring
-2. add persistence for acceptor state
-3. add timeouts, retries, and backoff for proposers/leaders
-4. add replicas and state machine application for Multi-Paxos
-5. add tests for partitions, node restarts, and log recovery
+## Major Test Scenarios
+
+Current tests cover more than happy paths. They include:
+
+- Paxos safety when a later proposer must inherit an accepted value
+- Multi-Paxos stable leader reuse across multiple slots
+- preserving accepted values across leader takeover
+- timeout, drop, and quorum-failure scenarios through transport faults
+- persistent acceptor recovery
+- persistent chosen-log recovery
+- persistent replica commit/apply recovery
+- late-joining replica catch-up
+- network partition and recovery
+- leader heartbeat keeping the lease alive
+- re-prepare after lease expiry
+- concurrent leader competition
+- repeated preemption and retry
+
+## Current Boundaries
+
+This codebase is useful for teaching and experimentation, but it still does not include:
+
+- dynamic membership changes
+- real RPC or cross-process networking
+- client request deduplication and idempotency
+- log compaction and snapshots
+- a stricter leader election protocol
+- long-running randomized fault stress tests
+
+## Package Docs
+
+- [paxos/README.md](/Users/cpd/my_code/AI_code/PaxosAndMultiPaxos/paxos/README.md:1)
+- [multipaxos/README.md](/Users/cpd/my_code/AI_code/PaxosAndMultiPaxos/multipaxos/README.md:1)
