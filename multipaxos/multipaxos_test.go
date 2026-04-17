@@ -570,6 +570,140 @@ func TestLeaderRepreparesAfterLeaseExpiry(t *testing.T) {
 	}
 }
 
+func TestConcurrentLeadersConvergeOnSingleSlotValue(t *testing.T) {
+	cluster := NewCluster("a1", "a2", "a3")
+	leader1 := NewLeader("leader-1")
+	leader2 := NewLeader("leader-2")
+
+	start := make(chan struct{})
+	type result struct {
+		leader string
+		entry  Entry
+		ok     bool
+	}
+	results := make(chan result, 2)
+
+	go func() {
+		<-start
+		entry, ok := leader1.Propose(cluster, 1, "cmd-from-leader-1")
+		results <- result{leader: leader1.NodeID, entry: entry, ok: ok}
+	}()
+	go func() {
+		<-start
+		entry, ok := leader2.Propose(cluster, 1, "cmd-from-leader-2")
+		results <- result{leader: leader2.NodeID, entry: entry, ok: ok}
+	}()
+
+	close(start)
+	first := <-results
+	second := <-results
+	log := cluster.Log()
+	t.Logf("concurrent results: %+v %+v", first, second)
+	t.Logf("final log after concurrent leaders: %+v", log)
+
+	if len(log) != 1 {
+		t.Fatalf("expected exactly one chosen entry for slot 1, got %+v", log)
+	}
+	if log[0].Slot != 1 {
+		t.Fatalf("expected chosen slot 1, got %+v", log[0])
+	}
+	if first.ok && first.entry.Command != log[0].Command {
+		t.Fatalf("first leader observed %v, but chosen value is %v", first.entry.Command, log[0].Command)
+	}
+	if second.ok && second.entry.Command != log[0].Command {
+		t.Fatalf("second leader observed %v, but chosen value is %v", second.entry.Command, log[0].Command)
+	}
+	if !first.ok && !second.ok {
+		t.Fatal("expected at least one concurrent leader attempt to succeed")
+	}
+}
+
+func TestRepeatedLeaderTakeoverPreservesChosenSlotValue(t *testing.T) {
+	cluster := NewCluster("a1", "a2", "a3")
+
+	leader1 := NewLeader("leader-1")
+	entry1, ok := leader1.Propose(cluster, 1, "cmd-1")
+	if !ok {
+		t.Fatal("first leader should choose slot 1")
+	}
+
+	leader2 := NewLeader("leader-2")
+	entry2, ok := leader2.Propose(cluster, 1, "cmd-2")
+	if !ok {
+		t.Fatal("second leader should complete slot 1 takeover")
+	}
+
+	leader3 := NewLeader("leader-3")
+	entry3, ok := leader3.Propose(cluster, 1, "cmd-3")
+	if !ok {
+		t.Fatal("third leader should complete slot 1 takeover")
+	}
+
+	t.Logf("repeated takeover results: %+v %+v %+v", entry1, entry2, entry3)
+	if entry1.Command != "cmd-1" {
+		t.Fatalf("expected initial chosen value cmd-1, got %v", entry1.Command)
+	}
+	if entry2.Command != "cmd-1" || entry3.Command != "cmd-1" {
+		t.Fatalf("expected later takeovers to preserve cmd-1, got entry2=%+v entry3=%+v", entry2, entry3)
+	}
+}
+
+func TestLeaderRetriesAcrossMultipleFailedPrepareRounds(t *testing.T) {
+	cluster := NewCluster("a1", "a2", "a3")
+	leader := NewLeader("leader-1")
+	leader.Retry.Timeout = 20 * time.Millisecond
+	leader.Retry.MaxRetries = 2
+	leader.Retry.InitialBackoff = time.Millisecond
+	transport := &flakyTransport{
+		delegate:              InProcessTransport{},
+		prepareDropsRemaining: 5,
+	}
+
+	entry, ok := leader.ProposeWithTransport(cluster, transport, 1, "retry-after-many-failures")
+	t.Logf("entry after repeated failed prepare rounds: %+v", entry)
+	if !ok {
+		t.Fatal("proposal should succeed after exhausting multiple failed prepare rounds")
+	}
+	if entry.Command != "retry-after-many-failures" {
+		t.Fatalf("unexpected command after repeated retries: %v", entry.Command)
+	}
+	if leader.ActiveProposal.Number < 3 {
+		t.Fatalf("expected proposal number to advance across retries, got %s", leader.ActiveProposal)
+	}
+}
+
+func TestStaleLeaderCanRecoverAfterBeingPreempted(t *testing.T) {
+	cluster := NewCluster("a1", "a2", "a3")
+
+	leader1 := NewLeader("leader-1")
+	leader1.Retry.Timeout = 20 * time.Millisecond
+	leader1.Retry.MaxRetries = 1
+	leader1.Retry.InitialBackoff = time.Millisecond
+	if !leader1.Prepare(cluster) {
+		t.Fatal("leader1 prepare should succeed")
+	}
+	initialProposal := leader1.ActiveProposal
+
+	leader2 := NewLeader("leader-2")
+	entry1, ok := leader2.Propose(cluster, 1, "cmd-from-leader-2")
+	if !ok {
+		t.Fatal("leader2 should preempt and choose slot 1")
+	}
+
+	entry2, ok := leader1.Propose(cluster, 2, "cmd-from-leader-1")
+	t.Logf("leader2 chosen entry: %+v", entry1)
+	t.Logf("leader1 recovered entry after preemption: %+v", entry2)
+	if !ok {
+		t.Fatal("stale leader should recover by re-preparing and then choose slot 2")
+	}
+	if !leader1.ActiveProposal.Greater(initialProposal) {
+		t.Fatalf("expected stale leader to advance proposal beyond %s, got %s", initialProposal, leader1.ActiveProposal)
+	}
+	if entry2.Slot != 2 || entry2.Command != "cmd-from-leader-1" {
+		t.Fatalf("unexpected recovered slot 2 entry: %+v", entry2)
+	}
+}
+
 func TestMultiPaxosNetworkTransportHealsPartitionAndContinues(t *testing.T) {
 	network := simnet.NewNetwork()
 	transport := NewNetworkTransport("leader-1", network)
