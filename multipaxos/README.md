@@ -181,6 +181,10 @@ leader state: leader(leader-1, proposal=1/leader-1)
 GOCACHE=$(pwd)/.gocache go test ./...
 ```
 
+第一个测试验证稳定 leader 可以复用一次 Prepare 来连续提交多个 slot
+
+第二个测试验证新 leader 接管后，不能覆盖某个 slot 已经被接受的旧值
+
 ## 当前实现边界
 
 这个实现主要用于说明 Multi-Paxos 的“稳定 leader 复用 phase 1”这一点，因此省略了很多真实系统必需能力：

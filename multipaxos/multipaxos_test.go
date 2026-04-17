@@ -2,6 +2,9 @@ package multipaxos
 
 import "testing"
 
+// TestMultiPaxosReusesLeaderForMultipleSlots verifies the common Multi-Paxos path:
+// once a leader has completed the initial prepare phase, it can continue
+// proposing values for multiple log slots under the same active proposal.
 func TestMultiPaxosReusesLeaderForMultipleSlots(t *testing.T) {
 	cluster := NewCluster("a1", "a2", "a3")
 	leader := NewLeader("leader-1")
@@ -28,6 +31,10 @@ func TestMultiPaxosReusesLeaderForMultipleSlots(t *testing.T) {
 	}
 }
 
+// TestMultiPaxosKeepsAcceptedSlotValue verifies the per-slot safety rule:
+// if one leader has already caused a slot to be accepted, a later leader may
+// take over with a higher proposal number, but it must preserve that slot's
+// accepted value instead of overwriting it with a different command.
 func TestMultiPaxosKeepsAcceptedSlotValue(t *testing.T) {
 	cluster := NewCluster("a1", "a2", "a3")
 

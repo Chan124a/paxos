@@ -143,6 +143,10 @@ accept quorum: 3/2 accepted=true
 GOCACHE=$(pwd)/.gocache go test ./...
 ```
 
+第一个测试验证“正常路径下，提议值被多数派接受并成为 chosen value”
+
+第二个测试验证“后续更高 proposal 必须继承之前已被接受的值，不能破坏 Paxos 安全性”
+
 ## 当前实现边界
 
 这个实现刻意保持最小化，适合学习算法主流程，但不包含以下能力：

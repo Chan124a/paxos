@@ -2,6 +2,9 @@ package paxos
 
 import "testing"
 
+// TestSingleValuePaxosChoosesValue verifies the happy path:
+// one proposer talks to three fresh acceptors and gets a quorum,
+// so the originally proposed value should become the chosen value.
 func TestSingleValuePaxosChoosesValue(t *testing.T) {
 	acceptors := []*Acceptor{
 		{ID: "a1"},
@@ -23,6 +26,10 @@ func TestSingleValuePaxosChoosesValue(t *testing.T) {
 	}
 }
 
+// TestPaxosPreservesPreviouslyAcceptedValue verifies the Paxos safety rule:
+// after one value has already been accepted by a quorum, a later proposer may
+// use a higher proposal number, but it must carry forward the previously
+// accepted value instead of replacing it with a new one.
 func TestPaxosPreservesPreviouslyAcceptedValue(t *testing.T) {
 	acceptors := []*Acceptor{
 		{ID: "a1"},
