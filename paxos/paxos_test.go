@@ -128,3 +128,22 @@ func TestPaxosUsesTransportInterface(t *testing.T) {
 		t.Fatalf("expected 1 learn call, got %d", learnCalls)
 	}
 }
+
+func TestPaxosFaultTransportDroppedPrepareBreaksQuorum(t *testing.T) {
+	acceptors := []*Acceptor{
+		{ID: "a1"},
+		{ID: "a2"},
+		{ID: "a3"},
+	}
+	proposer := NewProposer("p1")
+	learner := &Learner{}
+	transport := NewFaultInjectingTransport()
+	transport.DropPrepareTo("a2")
+	transport.DropPrepareTo("a3")
+
+	id, value, ok := proposer.RunWithTransport(acceptors, learner, transport, "v1")
+	t.Logf("proposal=%s value=%v ok=%t after dropping prepare to a2,a3", id, value, ok)
+	if ok {
+		t.Fatalf("proposal %s should fail without prepare quorum", id)
+	}
+}

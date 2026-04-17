@@ -150,3 +150,17 @@ func TestMultiPaxosUsesTransportInterface(t *testing.T) {
 		t.Fatalf("expected 1 get-entry call, got %d", getEntryCalls)
 	}
 }
+
+func TestMultiPaxosFaultTransportDisconnectedAcceptorsBreakQuorum(t *testing.T) {
+	cluster := NewCluster("a1", "a2", "a3")
+	leader := NewLeader("leader-1")
+	transport := NewFaultInjectingTransport()
+	transport.DisconnectAcceptor("a2")
+	transport.DisconnectAcceptor("a3")
+
+	entry, ok := leader.ProposeWithTransport(cluster, transport, 1, "cmd-1")
+	t.Logf("entry=%+v ok=%t with a2,a3 disconnected", entry, ok)
+	if ok {
+		t.Fatal("proposal should fail without a majority of reachable acceptors")
+	}
+}
