@@ -96,6 +96,7 @@ func (t *NetworkTransport) GetEntry(target *Cluster, slot int) (Entry, bool) {
 	return result.entry, result.ok
 }
 
+// clusterNodeID derives a stable simulated-network destination ID for one cluster actor.
 func clusterNodeID(target *Cluster) string {
 	return fmt.Sprintf("cluster:%p", target)
 }

@@ -12,11 +12,13 @@ type FaultInjectingTransport struct {
 
 	mu sync.RWMutex
 
+	// These maps model per-acceptor connectivity and per-message drop rules.
 	disconnectedAcceptors map[string]bool
 	dropPrepare           map[string]bool
 	dropAccept            map[string]bool
 	dropLearn             bool
 
+	// These delays simulate fixed latency for each message class.
 	prepareDelay time.Duration
 	acceptDelay  time.Duration
 	learnDelay   time.Duration

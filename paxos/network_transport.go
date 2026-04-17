@@ -54,6 +54,7 @@ func (t *NetworkTransport) SendLearn(target *Learner, id ProposalID, value any) 
 	<-done
 }
 
+// learnerNodeID derives a stable simulated-network destination ID for one learner.
 func learnerNodeID(target *Learner) string {
 	return fmt.Sprintf("learner:%p", target)
 }
