@@ -1,5 +1,7 @@
 # Consensus Examples in Go
 
+English version: [README.en.md](/Users/cpd/my_code/AI_code/test/README.en.md:1)
+
 这个项目用 Go 实现了两份教学型共识算法代码：
 
 - 单值 `Paxos`
