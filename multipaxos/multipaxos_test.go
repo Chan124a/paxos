@@ -1,6 +1,56 @@
 package multipaxos
 
-import "testing"
+import (
+	"sync"
+	"testing"
+
+	"consensus/paxos"
+)
+
+type countingTransport struct {
+	delegate           Transport
+	mu                 sync.Mutex
+	prepareCalls       int
+	acceptCalls        int
+	queryAcceptedCalls int
+	learnCalls         int
+	getEntryCalls      int
+}
+
+func (t *countingTransport) SendPrepare(target *Acceptor, id paxos.ProposalID) bool {
+	t.mu.Lock()
+	t.prepareCalls++
+	t.mu.Unlock()
+	return t.delegate.SendPrepare(target, id)
+}
+
+func (t *countingTransport) SendAccept(target *Acceptor, slot int, id paxos.ProposalID, value any) bool {
+	t.mu.Lock()
+	t.acceptCalls++
+	t.mu.Unlock()
+	return t.delegate.SendAccept(target, slot, id, value)
+}
+
+func (t *countingTransport) QueryAccepted(target *Acceptor, slot int) (paxos.ProposalID, any, bool) {
+	t.mu.Lock()
+	t.queryAcceptedCalls++
+	t.mu.Unlock()
+	return t.delegate.QueryAccepted(target, slot)
+}
+
+func (t *countingTransport) Learn(target *Cluster, slot int, proposal paxos.ProposalID, command any) {
+	t.mu.Lock()
+	t.learnCalls++
+	t.mu.Unlock()
+	t.delegate.Learn(target, slot, proposal, command)
+}
+
+func (t *countingTransport) GetEntry(target *Cluster, slot int) (Entry, bool) {
+	t.mu.Lock()
+	t.getEntryCalls++
+	t.mu.Unlock()
+	return t.delegate.GetEntry(target, slot)
+}
 
 // TestMultiPaxosReusesLeaderForMultipleSlots verifies the common Multi-Paxos path:
 // once a leader has completed the initial prepare phase, it can continue
@@ -60,5 +110,43 @@ func TestMultiPaxosKeepsAcceptedSlotValue(t *testing.T) {
 	t.Logf("leader %q observed chosen slot 1 result: proposal=%s command=%v", leader2.NodeID, entry.Proposal, entry.Command)
 	if entry.Command != "cmd-1" {
 		t.Fatalf("expected chosen slot value to remain cmd-1, got %v", entry.Command)
+	}
+}
+
+func TestMultiPaxosUsesTransportInterface(t *testing.T) {
+	cluster := NewCluster("a1", "a2", "a3")
+	leader := NewLeader("leader-1")
+	transport := &countingTransport{delegate: InProcessTransport{}}
+
+	entry, ok := leader.ProposeWithTransport(cluster, transport, 1, "transport-cmd")
+	if !ok {
+		t.Fatal("slot proposal should succeed")
+	}
+	if entry.Command != "transport-cmd" {
+		t.Fatalf("unexpected entry command: %v", entry.Command)
+	}
+
+	transport.mu.Lock()
+	prepareCalls := transport.prepareCalls
+	acceptCalls := transport.acceptCalls
+	queryAcceptedCalls := transport.queryAcceptedCalls
+	learnCalls := transport.learnCalls
+	getEntryCalls := transport.getEntryCalls
+	transport.mu.Unlock()
+
+	if prepareCalls != len(cluster.Acceptors) {
+		t.Fatalf("expected %d prepare calls, got %d", len(cluster.Acceptors), prepareCalls)
+	}
+	if queryAcceptedCalls != len(cluster.Acceptors) {
+		t.Fatalf("expected %d accepted queries, got %d", len(cluster.Acceptors), queryAcceptedCalls)
+	}
+	if acceptCalls != len(cluster.Acceptors) {
+		t.Fatalf("expected %d accept calls, got %d", len(cluster.Acceptors), acceptCalls)
+	}
+	if learnCalls != 1 {
+		t.Fatalf("expected 1 learn call, got %d", learnCalls)
+	}
+	if getEntryCalls != 1 {
+		t.Fatalf("expected 1 get-entry call, got %d", getEntryCalls)
 	}
 }

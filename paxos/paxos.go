@@ -180,6 +180,35 @@ type learnerSnapshotRequest struct {
 	resp chan learnerSnapshot
 }
 
+// Transport abstracts message delivery between Paxos roles.
+//
+// The default implementation in this package is in-process and forwards
+// requests to actor-backed nodes over channels, but callers can replace it with
+// a custom transport later.
+type Transport interface {
+	SendPrepare(target *Acceptor, id ProposalID) Promise
+	SendAccept(target *Acceptor, id ProposalID, value any) bool
+	SendLearn(target *Learner, id ProposalID, value any)
+}
+
+// InProcessTransport delivers Paxos messages inside the current process.
+type InProcessTransport struct{}
+
+// SendPrepare forwards a phase-1 request to the target acceptor.
+func (InProcessTransport) SendPrepare(target *Acceptor, id ProposalID) Promise {
+	return target.Prepare(id)
+}
+
+// SendAccept forwards a phase-2 request to the target acceptor.
+func (InProcessTransport) SendAccept(target *Acceptor, id ProposalID, value any) bool {
+	return target.Accept(id, value)
+}
+
+// SendLearn forwards the chosen value notification to the learner.
+func (InProcessTransport) SendLearn(target *Learner, id ProposalID, value any) {
+	target.Learn(id, value)
+}
+
 // Learner stores the chosen result once a quorum has accepted a value.
 //
 // This implementation keeps only the first chosen value for the instance.
@@ -263,13 +292,18 @@ func (p *Proposer) nextProposalID() ProposalID {
 // to the highest accepted proposal. It then sends an accept request and, if a
 // quorum accepts, informs the learner of the chosen result.
 func (p *Proposer) Run(acceptors []*Acceptor, learner *Learner, proposed any) (ProposalID, any, bool) {
+	return p.RunWithTransport(acceptors, learner, InProcessTransport{}, proposed)
+}
+
+// RunWithTransport executes a full Paxos round using the supplied transport.
+func (p *Proposer) RunWithTransport(acceptors []*Acceptor, learner *Learner, transport Transport, proposed any) (ProposalID, any, bool) {
 	id := p.nextProposalID()
 	quorum := len(acceptors)/2 + 1
 
 	promiseCh := make(chan Promise, len(acceptors))
 	for _, acceptor := range acceptors {
 		go func(acceptor *Acceptor) {
-			promiseCh <- acceptor.Prepare(id)
+			promiseCh <- transport.SendPrepare(acceptor, id)
 		}(acceptor)
 	}
 
@@ -298,7 +332,7 @@ func (p *Proposer) Run(acceptors []*Acceptor, learner *Learner, proposed any) (P
 	acceptCh := make(chan bool, len(acceptors))
 	for _, acceptor := range acceptors {
 		go func(acceptor *Acceptor) {
-			acceptCh <- acceptor.Accept(id, value)
+			acceptCh <- transport.SendAccept(acceptor, id, value)
 		}(acceptor)
 	}
 
@@ -312,6 +346,6 @@ func (p *Proposer) Run(acceptors []*Acceptor, learner *Learner, proposed any) (P
 		return id, nil, false
 	}
 
-	learner.Learn(id, value)
+	transport.SendLearn(learner, id, value)
 	return id, value, true
 }

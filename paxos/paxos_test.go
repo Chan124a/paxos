@@ -1,6 +1,38 @@
 package paxos
 
-import "testing"
+import (
+	"sync"
+	"testing"
+)
+
+type countingTransport struct {
+	delegate     Transport
+	mu           sync.Mutex
+	prepareCalls int
+	acceptCalls  int
+	learnCalls   int
+}
+
+func (t *countingTransport) SendPrepare(target *Acceptor, id ProposalID) Promise {
+	t.mu.Lock()
+	t.prepareCalls++
+	t.mu.Unlock()
+	return t.delegate.SendPrepare(target, id)
+}
+
+func (t *countingTransport) SendAccept(target *Acceptor, id ProposalID, value any) bool {
+	t.mu.Lock()
+	t.acceptCalls++
+	t.mu.Unlock()
+	return t.delegate.SendAccept(target, id, value)
+}
+
+func (t *countingTransport) SendLearn(target *Learner, id ProposalID, value any) {
+	t.mu.Lock()
+	t.learnCalls++
+	t.mu.Unlock()
+	t.delegate.SendLearn(target, id, value)
+}
 
 // TestSingleValuePaxosChoosesValue verifies the happy path:
 // one proposer talks to three fresh acceptors and gets a quorum,
@@ -59,5 +91,40 @@ func TestPaxosPreservesPreviouslyAcceptedValue(t *testing.T) {
 	t.Logf("second proposer completed proposal=%s and observed chosen value=%v", secondID, value)
 	if value != "v1" {
 		t.Fatalf("expected previously accepted value to win, got %v", value)
+	}
+}
+
+func TestPaxosUsesTransportInterface(t *testing.T) {
+	acceptors := []*Acceptor{
+		{ID: "a1"},
+		{ID: "a2"},
+		{ID: "a3"},
+	}
+	learner := &Learner{}
+	proposer := NewProposer("p1")
+	transport := &countingTransport{delegate: InProcessTransport{}}
+
+	id, value, ok := proposer.RunWithTransport(acceptors, learner, transport, "transport-value")
+	if !ok {
+		t.Fatalf("proposal %v should succeed", id)
+	}
+	if value != "transport-value" {
+		t.Fatalf("unexpected chosen value: %v", value)
+	}
+
+	transport.mu.Lock()
+	prepareCalls := transport.prepareCalls
+	acceptCalls := transport.acceptCalls
+	learnCalls := transport.learnCalls
+	transport.mu.Unlock()
+
+	if prepareCalls != len(acceptors) {
+		t.Fatalf("expected %d prepare calls, got %d", len(acceptors), prepareCalls)
+	}
+	if acceptCalls != len(acceptors) {
+		t.Fatalf("expected %d accept calls, got %d", len(acceptors), acceptCalls)
+	}
+	if learnCalls != 1 {
+		t.Fatalf("expected 1 learn call, got %d", learnCalls)
 	}
 }

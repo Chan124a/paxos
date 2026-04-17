@@ -199,6 +199,47 @@ type clusterState struct {
 	log map[int]Entry
 }
 
+// Transport abstracts message delivery between Multi-Paxos roles.
+//
+// The default implementation forwards requests inside the current process, but
+// the leader only depends on this interface instead of calling acceptors and
+// cluster state holders directly.
+type Transport interface {
+	SendPrepare(target *Acceptor, id paxos.ProposalID) bool
+	SendAccept(target *Acceptor, slot int, id paxos.ProposalID, value any) bool
+	QueryAccepted(target *Acceptor, slot int) (paxos.ProposalID, any, bool)
+	Learn(target *Cluster, slot int, proposal paxos.ProposalID, command any)
+	GetEntry(target *Cluster, slot int) (Entry, bool)
+}
+
+// InProcessTransport delivers Multi-Paxos messages inside the current process.
+type InProcessTransport struct{}
+
+// SendPrepare forwards a leader prepare request to the target acceptor.
+func (InProcessTransport) SendPrepare(target *Acceptor, id paxos.ProposalID) bool {
+	return target.Prepare(id)
+}
+
+// SendAccept forwards a slot accept request to the target acceptor.
+func (InProcessTransport) SendAccept(target *Acceptor, slot int, id paxos.ProposalID, value any) bool {
+	return target.Accept(slot, id, value)
+}
+
+// QueryAccepted asks the target acceptor for its currently accepted slot value.
+func (InProcessTransport) QueryAccepted(target *Acceptor, slot int) (paxos.ProposalID, any, bool) {
+	return target.Accepted(slot)
+}
+
+// Learn forwards a chosen log entry notification to the cluster log holder.
+func (InProcessTransport) Learn(target *Cluster, slot int, proposal paxos.ProposalID, command any) {
+	target.learn(slot, proposal, command)
+}
+
+// GetEntry retrieves one learned log entry from the cluster log holder.
+func (InProcessTransport) GetEntry(target *Cluster, slot int) (Entry, bool) {
+	return target.getEntry(slot)
+}
+
 // Cluster is a small in-memory harness for coordinating Multi-Paxos acceptors.
 //
 // It provides quorum calculation and stores the chosen log entries learned for
@@ -318,11 +359,16 @@ func (l *Leader) nextProposal() paxos.ProposalID {
 // On success, the leader records the active proposal and can reuse it for
 // subsequent slot proposals.
 func (l *Leader) Prepare(cluster *Cluster) bool {
+	return l.PrepareWithTransport(cluster, InProcessTransport{})
+}
+
+// PrepareWithTransport runs the initial phase-1 round through the supplied transport.
+func (l *Leader) PrepareWithTransport(cluster *Cluster, transport Transport) bool {
 	id := l.nextProposal()
 	respCh := make(chan bool, len(cluster.Acceptors))
 	for _, acceptor := range cluster.Acceptors {
 		go func(acceptor *Acceptor) {
-			respCh <- acceptor.Prepare(id)
+			respCh <- transport.SendPrepare(acceptor, id)
 		}(acceptor)
 	}
 
@@ -346,8 +392,13 @@ func (l *Leader) Prepare(cluster *Cluster) bool {
 // phase-2 requests, it checks whether the slot already has an accepted value
 // and, if so, carries that value forward to preserve Paxos safety.
 func (l *Leader) Propose(cluster *Cluster, slot int, command any) (Entry, bool) {
+	return l.ProposeWithTransport(cluster, InProcessTransport{}, slot, command)
+}
+
+// ProposeWithTransport proposes a command for one slot through the supplied transport.
+func (l *Leader) ProposeWithTransport(cluster *Cluster, transport Transport, slot int, command any) (Entry, bool) {
 	if !l.Prepared {
-		if !l.Prepare(cluster) {
+		if !l.PrepareWithTransport(cluster, transport) {
 			return Entry{}, false
 		}
 	}
@@ -361,7 +412,7 @@ func (l *Leader) Propose(cluster *Cluster, slot int, command any) (Entry, bool) 
 	acceptedCh := make(chan slotAccepted, len(cluster.Acceptors))
 	for _, acceptor := range cluster.Acceptors {
 		go func(acceptor *Acceptor) {
-			proposal, acceptedValue, ok := acceptor.Accepted(slot)
+			proposal, acceptedValue, ok := transport.QueryAccepted(acceptor, slot)
 			acceptedCh <- slotAccepted{proposal: proposal, value: acceptedValue, ok: ok}
 		}(acceptor)
 	}
@@ -381,7 +432,7 @@ func (l *Leader) Propose(cluster *Cluster, slot int, command any) (Entry, bool) 
 	respCh := make(chan bool, len(cluster.Acceptors))
 	for _, acceptor := range cluster.Acceptors {
 		go func(acceptor *Acceptor) {
-			respCh <- acceptor.Accept(slot, l.ActiveProposal, value)
+			respCh <- transport.SendAccept(acceptor, slot, l.ActiveProposal, value)
 		}(acceptor)
 	}
 
@@ -395,8 +446,8 @@ func (l *Leader) Propose(cluster *Cluster, slot int, command any) (Entry, bool) 
 		return Entry{}, false
 	}
 
-	cluster.learn(slot, l.ActiveProposal, value)
-	entry, ok := cluster.getEntry(slot)
+	transport.Learn(cluster, slot, l.ActiveProposal, value)
+	entry, ok := transport.GetEntry(cluster, slot)
 	return entry, ok
 }
 
