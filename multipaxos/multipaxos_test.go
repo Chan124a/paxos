@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"consensus/paxos"
 )
@@ -50,6 +51,39 @@ func (t *countingTransport) GetEntry(target *Cluster, slot int) (Entry, bool) {
 	t.mu.Lock()
 	t.getEntryCalls++
 	t.mu.Unlock()
+	return t.delegate.GetEntry(target, slot)
+}
+
+type flakyTransport struct {
+	delegate              Transport
+	mu                    sync.Mutex
+	prepareDropsRemaining int
+}
+
+func (t *flakyTransport) SendPrepare(target *Acceptor, id paxos.ProposalID) bool {
+	t.mu.Lock()
+	if t.prepareDropsRemaining > 0 {
+		t.prepareDropsRemaining--
+		t.mu.Unlock()
+		return false
+	}
+	t.mu.Unlock()
+	return t.delegate.SendPrepare(target, id)
+}
+
+func (t *flakyTransport) SendAccept(target *Acceptor, slot int, id paxos.ProposalID, value any) bool {
+	return t.delegate.SendAccept(target, slot, id, value)
+}
+
+func (t *flakyTransport) QueryAccepted(target *Acceptor, slot int) (paxos.ProposalID, any, bool) {
+	return t.delegate.QueryAccepted(target, slot)
+}
+
+func (t *flakyTransport) Learn(target *Cluster, slot int, proposal paxos.ProposalID, command any) {
+	t.delegate.Learn(target, slot, proposal, command)
+}
+
+func (t *flakyTransport) GetEntry(target *Cluster, slot int) (Entry, bool) {
 	return t.delegate.GetEntry(target, slot)
 }
 
@@ -135,14 +169,15 @@ func TestMultiPaxosUsesTransportInterface(t *testing.T) {
 	getEntryCalls := transport.getEntryCalls
 	transport.mu.Unlock()
 
-	if prepareCalls != len(cluster.Acceptors) {
-		t.Fatalf("expected %d prepare calls, got %d", len(cluster.Acceptors), prepareCalls)
+	quorum := len(cluster.Acceptors)/2 + 1
+	if prepareCalls < quorum || prepareCalls > len(cluster.Acceptors) {
+		t.Fatalf("expected prepare calls in [%d,%d], got %d", quorum, len(cluster.Acceptors), prepareCalls)
 	}
 	if queryAcceptedCalls != len(cluster.Acceptors) {
 		t.Fatalf("expected %d accepted queries, got %d", len(cluster.Acceptors), queryAcceptedCalls)
 	}
-	if acceptCalls != len(cluster.Acceptors) {
-		t.Fatalf("expected %d accept calls, got %d", len(cluster.Acceptors), acceptCalls)
+	if acceptCalls < quorum || acceptCalls > len(cluster.Acceptors) {
+		t.Fatalf("expected accept calls in [%d,%d], got %d", quorum, len(cluster.Acceptors), acceptCalls)
 	}
 	if learnCalls != 1 {
 		t.Fatalf("expected 1 learn call, got %d", learnCalls)
@@ -170,10 +205,12 @@ func TestPersistentAcceptorRestoresSlotState(t *testing.T) {
 	statePath := filepath.Join(t.TempDir(), "a1.json")
 
 	acceptor := NewPersistentAcceptor("a1", statePath)
-	cluster := &Cluster{Acceptors: []*Acceptor{acceptor, NewAcceptor("a2"), NewAcceptor("a3")}}
-	leader := NewLeader("leader-1")
-	if _, ok := leader.Propose(cluster, 1, "cmd-1"); !ok {
-		t.Fatal("first proposal should succeed")
+	proposal := paxos.ProposalID{Number: 1, NodeID: "leader-1"}
+	if !acceptor.Prepare(proposal) {
+		t.Fatal("persistent acceptor should accept initial prepare")
+	}
+	if !acceptor.Accept(1, proposal, "cmd-1") {
+		t.Fatal("persistent acceptor should accept initial slot value")
 	}
 
 	restarted := NewPersistentAcceptor("a1", statePath)
@@ -185,4 +222,25 @@ func TestPersistentAcceptorRestoresSlotState(t *testing.T) {
 		t.Fatalf("expected persisted slot value cmd-1, got %v", value)
 	}
 	t.Logf("restored slot 1 state: proposal=%s value=%v", proposal, value)
+}
+
+func TestMultiPaxosRetriesAfterPrepareTimeout(t *testing.T) {
+	cluster := NewCluster("a1", "a2", "a3")
+	leader := NewLeader("leader-1")
+	leader.Retry.Timeout = 20 * time.Millisecond
+	leader.Retry.MaxRetries = 1
+	leader.Retry.InitialBackoff = time.Millisecond
+	transport := &flakyTransport{
+		delegate:              InProcessTransport{},
+		prepareDropsRemaining: 2,
+	}
+
+	entry, ok := leader.ProposeWithTransport(cluster, transport, 1, "retry-cmd")
+	t.Logf("entry=%+v ok=%t after retry", entry, ok)
+	if !ok {
+		t.Fatal("proposal should succeed after one retry")
+	}
+	if entry.Command != "retry-cmd" {
+		t.Fatalf("unexpected entry command after retry: %v", entry.Command)
+	}
 }

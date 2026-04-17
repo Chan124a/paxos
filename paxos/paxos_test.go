@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
 
 type countingTransport struct {
@@ -32,6 +33,31 @@ func (t *countingTransport) SendLearn(target *Learner, id ProposalID, value any)
 	t.mu.Lock()
 	t.learnCalls++
 	t.mu.Unlock()
+	t.delegate.SendLearn(target, id, value)
+}
+
+type flakyTransport struct {
+	delegate              Transport
+	mu                    sync.Mutex
+	prepareDropsRemaining int
+}
+
+func (t *flakyTransport) SendPrepare(target *Acceptor, id ProposalID) Promise {
+	t.mu.Lock()
+	if t.prepareDropsRemaining > 0 {
+		t.prepareDropsRemaining--
+		t.mu.Unlock()
+		return Promise{}
+	}
+	t.mu.Unlock()
+	return t.delegate.SendPrepare(target, id)
+}
+
+func (t *flakyTransport) SendAccept(target *Acceptor, id ProposalID, value any) bool {
+	return t.delegate.SendAccept(target, id, value)
+}
+
+func (t *flakyTransport) SendLearn(target *Learner, id ProposalID, value any) {
 	t.delegate.SendLearn(target, id, value)
 }
 
@@ -119,11 +145,12 @@ func TestPaxosUsesTransportInterface(t *testing.T) {
 	learnCalls := transport.learnCalls
 	transport.mu.Unlock()
 
-	if prepareCalls != len(acceptors) {
-		t.Fatalf("expected %d prepare calls, got %d", len(acceptors), prepareCalls)
+	quorum := len(acceptors)/2 + 1
+	if prepareCalls < quorum || prepareCalls > len(acceptors) {
+		t.Fatalf("expected prepare calls in [%d,%d], got %d", quorum, len(acceptors), prepareCalls)
 	}
-	if acceptCalls != len(acceptors) {
-		t.Fatalf("expected %d accept calls, got %d", len(acceptors), acceptCalls)
+	if acceptCalls < quorum || acceptCalls > len(acceptors) {
+		t.Fatalf("expected accept calls in [%d,%d], got %d", quorum, len(acceptors), acceptCalls)
 	}
 	if learnCalls != 1 {
 		t.Fatalf("expected 1 learn call, got %d", learnCalls)
@@ -153,19 +180,47 @@ func TestPersistentAcceptorRestoresAcceptedState(t *testing.T) {
 	statePath := filepath.Join(t.TempDir(), "a1.json")
 
 	acceptor := NewPersistentAcceptor("a1", statePath)
-	first := NewProposer("p1")
-	learner := &Learner{}
-	acceptors := []*Acceptor{acceptor, NewAcceptor("a2"), NewAcceptor("a3")}
-	if _, _, ok := first.Run(acceptors, learner, "v1"); !ok {
-		t.Fatal("first proposal should succeed")
+	proposal := ProposalID{Number: 1, NodeID: "p1"}
+	promise := acceptor.Prepare(proposal)
+	if !promise.OK {
+		t.Fatal("persistent acceptor should accept initial prepare")
+	}
+	if !acceptor.Accept(proposal, "v1") {
+		t.Fatal("persistent acceptor should accept initial value")
 	}
 
 	restarted := NewPersistentAcceptor("a1", statePath)
-	promise := restarted.Prepare(ProposalID{Number: 10, NodeID: "p2"})
-	if !promise.OK {
+	restartedPromise := restarted.Prepare(ProposalID{Number: 10, NodeID: "p2"})
+	if !restartedPromise.OK {
 		t.Fatal("restarted acceptor should respond to higher-numbered prepare")
 	}
-	if !promise.HasAccepted || promise.AcceptedValue != "v1" {
-		t.Fatalf("expected persisted accepted value v1, got %+v", promise)
+	if !restartedPromise.HasAccepted || restartedPromise.AcceptedValue != "v1" {
+		t.Fatalf("expected persisted accepted value v1, got %+v", restartedPromise)
+	}
+}
+
+func TestPaxosRetriesAfterPrepareTimeout(t *testing.T) {
+	acceptors := []*Acceptor{
+		NewAcceptor("a1"),
+		NewAcceptor("a2"),
+		NewAcceptor("a3"),
+	}
+	proposer := NewProposer("p1")
+	proposer.Retry.Timeout = 20 * time.Millisecond
+	proposer.Retry.MaxRetries = 1
+	proposer.Retry.InitialBackoff = time.Millisecond
+	learner := &Learner{}
+	transport := &flakyTransport{
+		delegate:              InProcessTransport{},
+		prepareDropsRemaining: 2,
+	}
+
+	id, value, ok := proposer.RunWithTransport(acceptors, learner, transport, "retry-value")
+	t.Logf("proposal=%s value=%v ok=%t after retry", id, value, ok)
+	if !ok {
+		t.Fatal("proposal should succeed after one retry")
+	}
+	if value != "retry-value" {
+		t.Fatalf("unexpected value after retry: %v", value)
 	}
 }

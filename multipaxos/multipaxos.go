@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"consensus/paxos"
 )
@@ -48,6 +49,12 @@ type acceptedRequest struct {
 }
 
 type acceptedResponse struct {
+	proposal paxos.ProposalID
+	value    any
+	ok       bool
+}
+
+type acceptedStateResult struct {
 	proposal paxos.ProposalID
 	value    any
 	ok       bool
@@ -354,6 +361,14 @@ func (InProcessTransport) GetEntry(target *Cluster, slot int) (Entry, bool) {
 	return target.getEntry(slot)
 }
 
+// RetryConfig controls leader timeout and retry behavior.
+type RetryConfig struct {
+	Timeout           time.Duration
+	MaxRetries        int
+	InitialBackoff    time.Duration
+	BackoffMultiplier float64
+}
+
 // Cluster is a small in-memory harness for coordinating Multi-Paxos acceptors.
 //
 // It provides quorum calculation and stores the chosen log entries learned for
@@ -453,11 +468,21 @@ type Leader struct {
 	NextNumber     int
 	ActiveProposal paxos.ProposalID
 	Prepared       bool
+	Retry          RetryConfig
 }
 
 // NewLeader creates a leader with proposal numbering starting at 1.
 func NewLeader(nodeID string) *Leader {
-	return &Leader{NodeID: nodeID, NextNumber: 1}
+	return &Leader{
+		NodeID:     nodeID,
+		NextNumber: 1,
+		Retry: RetryConfig{
+			Timeout:           200 * time.Millisecond,
+			MaxRetries:        2,
+			InitialBackoff:    10 * time.Millisecond,
+			BackoffMultiplier: 2,
+		},
+	}
 }
 
 // nextProposal allocates the next locally unique proposal identifier for the
@@ -478,26 +503,19 @@ func (l *Leader) Prepare(cluster *Cluster) bool {
 
 // PrepareWithTransport runs the initial phase-1 round through the supplied transport.
 func (l *Leader) PrepareWithTransport(cluster *Cluster, transport Transport) bool {
-	id := l.nextProposal()
-	respCh := make(chan bool, len(cluster.Acceptors))
-	for _, acceptor := range cluster.Acceptors {
-		go func(acceptor *Acceptor) {
-			respCh <- transport.SendPrepare(acceptor, id)
-		}(acceptor)
+	attempts := l.Retry.MaxRetries + 1
+	if attempts < 1 {
+		attempts = 1
 	}
-
-	ok := 0
-	for range cluster.Acceptors {
-		if <-respCh {
-			ok++
+	for attempt := 0; attempt < attempts; attempt++ {
+		if l.prepareOnce(cluster, transport) {
+			return true
+		}
+		if attempt < attempts-1 {
+			time.Sleep(l.backoffForAttempt(attempt))
 		}
 	}
-	if ok < cluster.quorum() {
-		return false
-	}
-	l.ActiveProposal = id
-	l.Prepared = true
-	return true
+	return false
 }
 
 // Propose proposes a command for a single log slot.
@@ -511,36 +529,72 @@ func (l *Leader) Propose(cluster *Cluster, slot int, command any) (Entry, bool) 
 
 // ProposeWithTransport proposes a command for one slot through the supplied transport.
 func (l *Leader) ProposeWithTransport(cluster *Cluster, transport Transport, slot int, command any) (Entry, bool) {
+	attempts := l.Retry.MaxRetries + 1
+	if attempts < 1 {
+		attempts = 1
+	}
+
+	for attempt := 0; attempt < attempts; attempt++ {
+		entry, ok := l.proposeOnce(cluster, transport, slot, command)
+		if ok {
+			return entry, true
+		}
+		l.Prepared = false
+		if attempt < attempts-1 {
+			time.Sleep(l.backoffForAttempt(attempt))
+		}
+	}
+	return Entry{}, false
+}
+
+func (l *Leader) prepareOnce(cluster *Cluster, transport Transport) bool {
+	id := l.nextProposal()
+	respCh := make(chan bool, len(cluster.Acceptors))
+	for _, acceptor := range cluster.Acceptors {
+		go func(acceptor *Acceptor) {
+			respCh <- transport.SendPrepare(acceptor, id)
+		}(acceptor)
+	}
+
+	ok := countBoolResponses(respCh, len(cluster.Acceptors), cluster.quorum(), l.Retry.Timeout)
+	if ok < cluster.quorum() {
+		return false
+	}
+	l.ActiveProposal = id
+	l.Prepared = true
+	return true
+}
+
+func (l *Leader) proposeOnce(cluster *Cluster, transport Transport, slot int, command any) (Entry, bool) {
 	if !l.Prepared {
-		if !l.PrepareWithTransport(cluster, transport) {
+		if !l.prepareOnce(cluster, transport) {
 			return Entry{}, false
 		}
 	}
 
-	type slotAccepted struct {
-		proposal paxos.ProposalID
-		value    any
-		ok       bool
-	}
-
-	acceptedCh := make(chan slotAccepted, len(cluster.Acceptors))
+	acceptedCh := make(chan acceptedStateResult, len(cluster.Acceptors))
 	for _, acceptor := range cluster.Acceptors {
 		go func(acceptor *Acceptor) {
 			proposal, acceptedValue, ok := transport.QueryAccepted(acceptor, slot)
-			acceptedCh <- slotAccepted{proposal: proposal, value: acceptedValue, ok: ok}
+			acceptedCh <- acceptedStateResult{proposal: proposal, value: acceptedValue, ok: ok}
 		}(acceptor)
 	}
 
+	results := collectAccepted(acceptedCh, len(cluster.Acceptors), l.Retry.Timeout)
+	responses := 0
 	value := command
 	var maxAccepted paxos.ProposalID
 	var hasAccepted bool
-	for range cluster.Acceptors {
-		accepted := <-acceptedCh
+	for _, accepted := range results {
+		responses++
 		if accepted.ok && (!hasAccepted || accepted.proposal.Greater(maxAccepted)) {
 			maxAccepted = accepted.proposal
 			value = accepted.value
 			hasAccepted = true
 		}
+	}
+	if responses < cluster.quorum() {
+		return Entry{}, false
 	}
 
 	respCh := make(chan bool, len(cluster.Acceptors))
@@ -550,19 +604,136 @@ func (l *Leader) ProposeWithTransport(cluster *Cluster, transport Transport, slo
 		}(acceptor)
 	}
 
-	acceptedCount := 0
-	for range cluster.Acceptors {
-		if <-respCh {
-			acceptedCount++
-		}
-	}
+	acceptedCount := countBoolResponses(respCh, len(cluster.Acceptors), cluster.quorum(), l.Retry.Timeout)
 	if acceptedCount < cluster.quorum() {
 		return Entry{}, false
 	}
 
-	transport.Learn(cluster, slot, l.ActiveProposal, value)
-	entry, ok := transport.GetEntry(cluster, slot)
-	return entry, ok
+	done := make(chan struct{}, 1)
+	go func() {
+		transport.Learn(cluster, slot, l.ActiveProposal, value)
+		done <- struct{}{}
+	}()
+	if !waitForDone(done, l.Retry.Timeout) {
+		return Entry{}, false
+	}
+
+	entryCh := make(chan getEntryResponse, 1)
+	go func() {
+		entry, ok := transport.GetEntry(cluster, slot)
+		entryCh <- getEntryResponse{entry: entry, ok: ok}
+	}()
+	entryResults := collectEntryResponses(entryCh, 1, l.Retry.Timeout)
+	if len(entryResults) == 0 {
+		return Entry{}, false
+	}
+	return entryResults[0].entry, entryResults[0].ok
+}
+
+func (l *Leader) backoffForAttempt(attempt int) time.Duration {
+	backoff := l.Retry.InitialBackoff
+	if backoff <= 0 {
+		return 0
+	}
+	multiplier := l.Retry.BackoffMultiplier
+	if multiplier <= 1 {
+		multiplier = 1
+	}
+	for i := 0; i < attempt; i++ {
+		backoff = time.Duration(float64(backoff) * multiplier)
+	}
+	return backoff
+}
+
+func countBoolResponses(ch <-chan bool, total int, quorum int, timeout time.Duration) int {
+	accepted := 0
+	if timeout <= 0 {
+		for i := 0; i < total; i++ {
+			if <-ch {
+				accepted++
+			}
+		}
+		return accepted
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	for i := 0; i < total; i++ {
+		if accepted >= quorum {
+			return accepted
+		}
+		select {
+		case ok := <-ch:
+			if ok {
+				accepted++
+			}
+		case <-timer.C:
+			return accepted
+		}
+	}
+	return accepted
+}
+
+func collectAccepted(ch <-chan acceptedStateResult, total int, timeout time.Duration) []acceptedStateResult {
+	results := make([]acceptedStateResult, 0, total)
+	if timeout <= 0 {
+		for i := 0; i < total; i++ {
+			results = append(results, <-ch)
+		}
+		return results
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	for i := 0; i < total; i++ {
+		select {
+		case result := <-ch:
+			results = append(results, result)
+		case <-timer.C:
+			return results
+		}
+	}
+	return results
+}
+
+func collectEntryResponses(ch <-chan getEntryResponse, total int, timeout time.Duration) []getEntryResponse {
+	results := make([]getEntryResponse, 0, total)
+	if timeout <= 0 {
+		for i := 0; i < total; i++ {
+			results = append(results, <-ch)
+		}
+		return results
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	for i := 0; i < total; i++ {
+		select {
+		case result := <-ch:
+			results = append(results, result)
+		case <-timer.C:
+			return results
+		}
+	}
+	return results
+}
+
+func waitForDone(done <-chan struct{}, timeout time.Duration) bool {
+	if timeout <= 0 {
+		<-done
+		return true
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 // String returns a compact description of the leader state.

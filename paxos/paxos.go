@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 )
 
 // ProposalID identifies a Paxos proposal.
@@ -313,6 +314,14 @@ func (InProcessTransport) SendLearn(target *Learner, id ProposalID, value any) {
 	target.Learn(id, value)
 }
 
+// RetryConfig controls proposer timeout and retry behavior.
+type RetryConfig struct {
+	Timeout           time.Duration
+	MaxRetries        int
+	InitialBackoff    time.Duration
+	BackoffMultiplier float64
+}
+
 // Learner stores the chosen result once a quorum has accepted a value.
 //
 // This implementation keeps only the first chosen value for the instance.
@@ -374,11 +383,21 @@ func (l *Learner) loop() {
 type Proposer struct {
 	NodeID     string
 	NextNumber int
+	Retry      RetryConfig
 }
 
 // NewProposer creates a proposer with proposal numbering starting at 1.
 func NewProposer(nodeID string) *Proposer {
-	return &Proposer{NodeID: nodeID, NextNumber: 1}
+	return &Proposer{
+		NodeID:     nodeID,
+		NextNumber: 1,
+		Retry: RetryConfig{
+			Timeout:           200 * time.Millisecond,
+			MaxRetries:        2,
+			InitialBackoff:    10 * time.Millisecond,
+			BackoffMultiplier: 2,
+		},
+	}
 }
 
 // nextProposalID allocates the next locally unique proposal identifier for the
@@ -401,6 +420,27 @@ func (p *Proposer) Run(acceptors []*Acceptor, learner *Learner, proposed any) (P
 
 // RunWithTransport executes a full Paxos round using the supplied transport.
 func (p *Proposer) RunWithTransport(acceptors []*Acceptor, learner *Learner, transport Transport, proposed any) (ProposalID, any, bool) {
+	attempts := p.Retry.MaxRetries + 1
+	if attempts < 1 {
+		attempts = 1
+	}
+
+	var lastID ProposalID
+	for attempt := 0; attempt < attempts; attempt++ {
+		id, value, ok := p.runOnceWithTransport(acceptors, learner, transport, proposed)
+		lastID = id
+		if ok {
+			return id, value, true
+		}
+		if attempt < attempts-1 {
+			time.Sleep(p.backoffForAttempt(attempt))
+		}
+	}
+
+	return lastID, nil, false
+}
+
+func (p *Proposer) runOnceWithTransport(acceptors []*Acceptor, learner *Learner, transport Transport, proposed any) (ProposalID, any, bool) {
 	id := p.nextProposalID()
 	quorum := len(acceptors)/2 + 1
 
@@ -412,10 +452,12 @@ func (p *Proposer) RunWithTransport(acceptors []*Acceptor, learner *Learner, tra
 	}
 
 	promises := make([]Promise, 0, len(acceptors))
-	for range acceptors {
-		promise := <-promiseCh
+	for _, promise := range collectPromises(promiseCh, len(acceptors), p.Retry.Timeout) {
 		if promise.OK {
 			promises = append(promises, promise)
+			if len(promises) >= quorum {
+				break
+			}
 		}
 	}
 	if len(promises) < quorum {
@@ -440,16 +482,101 @@ func (p *Proposer) RunWithTransport(acceptors []*Acceptor, learner *Learner, tra
 		}(acceptor)
 	}
 
-	accepted := 0
-	for range acceptors {
-		if <-acceptCh {
-			accepted++
-		}
-	}
+	accepted := countAccepted(acceptCh, len(acceptors), quorum, p.Retry.Timeout)
 	if accepted < quorum {
 		return id, nil, false
 	}
 
-	transport.SendLearn(learner, id, value)
+	done := make(chan struct{}, 1)
+	go func() {
+		transport.SendLearn(learner, id, value)
+		done <- struct{}{}
+	}()
+	if !waitForDone(done, p.Retry.Timeout) {
+		return id, nil, false
+	}
 	return id, value, true
+}
+
+func (p *Proposer) backoffForAttempt(attempt int) time.Duration {
+	backoff := p.Retry.InitialBackoff
+	if backoff <= 0 {
+		return 0
+	}
+	multiplier := p.Retry.BackoffMultiplier
+	if multiplier <= 1 {
+		multiplier = 1
+	}
+	for i := 0; i < attempt; i++ {
+		backoff = time.Duration(float64(backoff) * multiplier)
+	}
+	return backoff
+}
+
+func collectPromises(ch <-chan Promise, total int, timeout time.Duration) []Promise {
+	results := make([]Promise, 0, total)
+	if timeout <= 0 {
+		for i := 0; i < total; i++ {
+			results = append(results, <-ch)
+		}
+		return results
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	for i := 0; i < total; i++ {
+		select {
+		case result := <-ch:
+			results = append(results, result)
+		case <-timer.C:
+			return results
+		}
+	}
+	return results
+}
+
+func countAccepted(ch <-chan bool, total int, quorum int, timeout time.Duration) int {
+	accepted := 0
+	if timeout <= 0 {
+		for i := 0; i < total; i++ {
+			if <-ch {
+				accepted++
+			}
+		}
+		return accepted
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	for i := 0; i < total; i++ {
+		if accepted >= quorum {
+			return accepted
+		}
+		select {
+		case ok := <-ch:
+			if ok {
+				accepted++
+			}
+		case <-timer.C:
+			return accepted
+		}
+	}
+	return accepted
+}
+
+func waitForDone(done <-chan struct{}, timeout time.Duration) bool {
+	if timeout <= 0 {
+		<-done
+		return true
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
