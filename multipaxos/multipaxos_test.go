@@ -244,3 +244,64 @@ func TestMultiPaxosRetriesAfterPrepareTimeout(t *testing.T) {
 		t.Fatalf("unexpected entry command after retry: %v", entry.Command)
 	}
 }
+
+func TestReplicaAppliesChosenEntriesInSlotOrder(t *testing.T) {
+	cluster := NewCluster("a1", "a2", "a3")
+	stateMachine := &SliceStateMachine{}
+	replica := NewReplica("r1", stateMachine)
+	cluster.AddReplica(replica)
+
+	leader := NewLeader("leader-1")
+	entry1, ok := leader.Propose(cluster, 1, "set x=1")
+	if !ok {
+		t.Fatal("slot 1 proposal should succeed")
+	}
+	entry2, ok := leader.Propose(cluster, 2, "set y=2")
+	if !ok {
+		t.Fatal("slot 2 proposal should succeed")
+	}
+
+	commitIndex, applied := replica.Snapshot()
+	t.Logf("replica applied entries after %+v %+v: %+v", entry1, entry2, applied)
+	if commitIndex != 2 {
+		t.Fatalf("expected commit index 2, got %d", commitIndex)
+	}
+	if len(applied) != 2 {
+		t.Fatalf("expected 2 applied commands, got %d", len(applied))
+	}
+	if applied[0].Slot != 1 || applied[0].Command != "set x=1" {
+		t.Fatalf("unexpected first applied command: %+v", applied[0])
+	}
+	if applied[1].Slot != 2 || applied[1].Command != "set y=2" {
+		t.Fatalf("unexpected second applied command: %+v", applied[1])
+	}
+}
+
+func TestReplicaWaitsForMissingLowerSlotBeforeApply(t *testing.T) {
+	cluster := NewCluster("a1", "a2", "a3")
+	stateMachine := &SliceStateMachine{}
+	replica := NewReplica("r1", stateMachine)
+	cluster.AddReplica(replica)
+
+	replica.Learn(Entry{Slot: 2, Proposal: paxos.ProposalID{Number: 1, NodeID: "leader-1"}, Command: "cmd-2"})
+	commitIndex, applied := replica.Snapshot()
+	if commitIndex != 0 {
+		t.Fatalf("expected commit index 0 before slot 1 arrives, got %d", commitIndex)
+	}
+	if len(applied) != 0 {
+		t.Fatalf("expected no applied commands before slot 1 arrives, got %+v", applied)
+	}
+
+	replica.Learn(Entry{Slot: 1, Proposal: paxos.ProposalID{Number: 1, NodeID: "leader-1"}, Command: "cmd-1"})
+	commitIndex, applied = replica.Snapshot()
+	t.Logf("replica applied after filling slot 1 gap: %+v", applied)
+	if commitIndex != 2 {
+		t.Fatalf("expected commit index 2 after filling gap, got %d", commitIndex)
+	}
+	if len(applied) != 2 {
+		t.Fatalf("expected 2 applied commands after filling gap, got %d", len(applied))
+	}
+	if applied[0].Slot != 1 || applied[1].Slot != 2 {
+		t.Fatalf("expected slot order [1,2], got %+v", applied)
+	}
+}

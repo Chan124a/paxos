@@ -18,6 +18,40 @@ type Entry struct {
 	Proposal paxos.ProposalID
 }
 
+// StateMachine applies committed log commands in slot order.
+type StateMachine interface {
+	Apply(slot int, command any) error
+}
+
+// AppliedCommand records one state-machine application event.
+type AppliedCommand struct {
+	Slot    int
+	Command any
+}
+
+// SliceStateMachine is a tiny in-memory state machine that records applied commands.
+type SliceStateMachine struct {
+	mu      sync.Mutex
+	applied []AppliedCommand
+}
+
+// Apply appends the command to the applied history.
+func (s *SliceStateMachine) Apply(slot int, command any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.applied = append(s.applied, AppliedCommand{Slot: slot, Command: command})
+	return nil
+}
+
+// Applied returns a snapshot of the applied command history.
+func (s *SliceStateMachine) Applied() []AppliedCommand {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]AppliedCommand, len(s.applied))
+	copy(out, s.applied)
+	return out
+}
+
 // slotState stores the promise and accepted value tracked for one log slot.
 //
 // In this simplified implementation, the same structure is also reused for the
@@ -302,6 +336,11 @@ type learnRequest struct {
 	done     chan struct{}
 }
 
+type addReplicaRequest struct {
+	replica *Replica
+	done    chan struct{}
+}
+
 type logRequest struct {
 	resp chan []Entry
 }
@@ -317,7 +356,8 @@ type getEntryResponse struct {
 }
 
 type clusterState struct {
-	log map[int]Entry
+	log      map[int]Entry
+	replicas []*Replica
 }
 
 // Transport abstracts message delivery between Multi-Paxos roles.
@@ -389,6 +429,14 @@ func NewCluster(ids ...string) *Cluster {
 	return &Cluster{Acceptors: acceptors}
 }
 
+// AddReplica registers a replica that should receive learned log entries.
+func (c *Cluster) AddReplica(replica *Replica) {
+	c.ensureLoop()
+	done := make(chan struct{}, 1)
+	c.inbox <- addReplicaRequest{replica: replica, done: done}
+	<-done
+}
+
 // quorum returns the minimum number of acceptors required for a majority.
 func (c *Cluster) quorum() int {
 	return len(c.Acceptors)/2 + 1
@@ -432,7 +480,18 @@ func (c *Cluster) loop() {
 		switch req := msg.(type) {
 		case learnRequest:
 			if _, exists := state.log[req.slot]; !exists {
-				state.log[req.slot] = Entry{Slot: req.slot, Proposal: req.proposal, Command: req.command}
+				entry := Entry{Slot: req.slot, Proposal: req.proposal, Command: req.command}
+				state.log[req.slot] = entry
+				for _, replica := range state.replicas {
+					replica.Learn(entry)
+				}
+			}
+			req.done <- struct{}{}
+		case addReplicaRequest:
+			state.replicas = append(state.replicas, req.replica)
+			entries := state.snapshot()
+			for _, entry := range entries {
+				req.replica.Learn(entry)
 			}
 			req.done <- struct{}{}
 		case logRequest:
@@ -733,6 +792,109 @@ func waitForDone(done <-chan struct{}, timeout time.Duration) bool {
 		return true
 	case <-timer.C:
 		return false
+	}
+}
+
+type replicaLearnRequest struct {
+	entry Entry
+	done  chan struct{}
+}
+
+type replicaSnapshot struct {
+	CommitIndex int
+	Applied     []AppliedCommand
+}
+
+type replicaSnapshotRequest struct {
+	resp chan replicaSnapshot
+}
+
+type replicaState struct {
+	learned     map[int]Entry
+	commitIndex int
+}
+
+// Replica receives learned log entries and applies them to a state machine in slot order.
+type Replica struct {
+	ID string
+
+	stateMachine StateMachine
+
+	startOnce sync.Once
+	inbox     chan any
+}
+
+// NewReplica creates a replica bound to the supplied state machine.
+func NewReplica(id string, stateMachine StateMachine) *Replica {
+	return &Replica{ID: id, stateMachine: stateMachine}
+}
+
+// Learn delivers one learned entry to the replica.
+func (r *Replica) Learn(entry Entry) {
+	r.ensureLoop()
+	done := make(chan struct{}, 1)
+	r.inbox <- replicaLearnRequest{entry: entry, done: done}
+	<-done
+}
+
+// Snapshot returns the replica's commit index and applied command history.
+func (r *Replica) Snapshot() (int, []AppliedCommand) {
+	r.ensureLoop()
+	resp := make(chan replicaSnapshot, 1)
+	r.inbox <- replicaSnapshotRequest{resp: resp}
+	snapshot := <-resp
+	return snapshot.CommitIndex, snapshot.Applied
+}
+
+func (r *Replica) ensureLoop() {
+	r.startOnce.Do(func() {
+		r.inbox = make(chan any)
+		go r.loop()
+	})
+}
+
+func (r *Replica) loop() {
+	state := replicaState{
+		learned:     make(map[int]Entry),
+		commitIndex: 0,
+	}
+	for msg := range r.inbox {
+		switch req := msg.(type) {
+		case replicaLearnRequest:
+			if _, exists := state.learned[req.entry.Slot]; !exists {
+				state.learned[req.entry.Slot] = req.entry
+				state.applyReady(r.stateMachine)
+			}
+			req.done <- struct{}{}
+		case replicaSnapshotRequest:
+			req.resp <- replicaSnapshot{
+				CommitIndex: state.commitIndex,
+				Applied:     snapshotApplied(r.stateMachine),
+			}
+		}
+	}
+}
+
+func (s *replicaState) applyReady(stateMachine StateMachine) {
+	for {
+		nextSlot := s.commitIndex + 1
+		entry, ok := s.learned[nextSlot]
+		if !ok {
+			return
+		}
+		if err := stateMachine.Apply(entry.Slot, entry.Command); err != nil {
+			panic(fmt.Sprintf("replica state machine apply failed at slot %d: %v", entry.Slot, err))
+		}
+		s.commitIndex = nextSlot
+	}
+}
+
+func snapshotApplied(stateMachine StateMachine) []AppliedCommand {
+	switch sm := stateMachine.(type) {
+	case interface{ Applied() []AppliedCommand }:
+		return sm.Applied()
+	default:
+		return nil
 	}
 }
 
