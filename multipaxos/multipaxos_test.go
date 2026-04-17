@@ -315,6 +315,77 @@ func TestReplicaWaitsForMissingLowerSlotBeforeApply(t *testing.T) {
 	}
 }
 
+// TestLeaderFillGapChoosesNoOp verifies that a leader can explicitly repair a
+// missing slot with a reserved no-op entry so ordered replica apply can resume.
+func TestLeaderFillGapChoosesNoOp(t *testing.T) {
+	cluster := NewCluster("a1", "a2", "a3")
+	stateMachine := &SliceStateMachine{}
+	replica := NewReplica("r1", stateMachine)
+	cluster.AddReplica(replica)
+
+	leader := NewLeader("leader-1")
+	entry2, ok := leader.Propose(cluster, 2, "cmd-2")
+	if !ok {
+		t.Fatal("slot 2 proposal should succeed before gap repair")
+	}
+	t.Logf("slot 2 chosen before repair: %+v", entry2)
+
+	commitIndex, applied := replica.Snapshot()
+	if commitIndex != 0 {
+		t.Fatalf("expected commit index 0 before gap repair, got %d", commitIndex)
+	}
+	if len(applied) != 0 {
+		t.Fatalf("expected no applied commands before gap repair, got %+v", applied)
+	}
+
+	entry1, ok := leader.FillGap(cluster, 1)
+	if !ok {
+		t.Fatal("gap fill for slot 1 should succeed")
+	}
+	t.Logf("slot 1 repaired with entry: %+v", entry1)
+	if entry1.Command != NoOpCommand {
+		t.Fatalf("expected no-op command for repaired slot, got %v", entry1.Command)
+	}
+
+	commitIndex, applied = replica.Snapshot()
+	t.Logf("replica applied after gap repair: %+v", applied)
+	if commitIndex != 2 {
+		t.Fatalf("expected commit index 2 after gap repair, got %d", commitIndex)
+	}
+	if len(applied) != 2 {
+		t.Fatalf("expected 2 applied commands after gap repair, got %d", len(applied))
+	}
+	if applied[0].Slot != 1 || applied[0].Command != NoOpCommand {
+		t.Fatalf("expected slot 1 no-op apply, got %+v", applied[0])
+	}
+	if applied[1].Slot != 2 || applied[1].Command != "cmd-2" {
+		t.Fatalf("expected slot 2 command to remain cmd-2, got %+v", applied[1])
+	}
+}
+
+// TestLeaderFillGapPreservesExistingSlotValue verifies that gap repair still
+// follows Paxos safety and does not overwrite a slot that already has a value.
+func TestLeaderFillGapPreservesExistingSlotValue(t *testing.T) {
+	cluster := NewCluster("a1", "a2", "a3")
+
+	leader1 := NewLeader("leader-1")
+	entry, ok := leader1.Propose(cluster, 1, "cmd-1")
+	if !ok {
+		t.Fatal("slot 1 proposal should succeed")
+	}
+	t.Logf("leader %q chose slot 1: %+v", leader1.NodeID, entry)
+
+	leader2 := NewLeader("leader-2")
+	repaired, ok := leader2.FillGap(cluster, 1)
+	if !ok {
+		t.Fatal("fill-gap on an already chosen slot should still succeed")
+	}
+	t.Logf("leader %q fill-gap result for slot 1: %+v", leader2.NodeID, repaired)
+	if repaired.Command != "cmd-1" {
+		t.Fatalf("expected existing slot value cmd-1 to be preserved, got %v", repaired.Command)
+	}
+}
+
 func TestMultiPaxosContinuesUnderMinorityNetworkPartition(t *testing.T) {
 	cluster := NewCluster("a1", "a2", "a3", "a4", "a5")
 	stateMachine := &SliceStateMachine{}

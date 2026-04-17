@@ -18,6 +18,12 @@ type Entry struct {
 	Proposal paxos.ProposalID
 }
 
+// NoOpCommand is the placeholder command used to fill an empty log slot.
+//
+// This implementation treats it as a reserved sentinel value for educational
+// gap-repair scenarios.
+const NoOpCommand = "__multi_paxos_noop__"
+
 // StateMachine applies committed log commands in slot order.
 type StateMachine interface {
 	Apply(slot int, command any) error
@@ -798,6 +804,15 @@ func (l *Leader) Propose(cluster *Cluster, slot int, command any) (Entry, bool) 
 	return l.ProposeWithTransport(cluster, InProcessTransport{}, slot, command)
 }
 
+// FillGap proposes a reserved no-op command for a missing log slot.
+//
+// If the slot already has an accepted or chosen value, normal Paxos safety
+// rules still apply and that value is preserved instead of being overwritten by
+// the no-op.
+func (l *Leader) FillGap(cluster *Cluster, slot int) (Entry, bool) {
+	return l.FillGapWithTransport(cluster, InProcessTransport{}, slot)
+}
+
 // ProposeWithTransport proposes a command for one slot through the supplied transport.
 func (l *Leader) ProposeWithTransport(cluster *Cluster, transport Transport, slot int, command any) (Entry, bool) {
 	attempts := l.Retry.MaxRetries + 1
@@ -816,6 +831,12 @@ func (l *Leader) ProposeWithTransport(cluster *Cluster, transport Transport, slo
 		}
 	}
 	return Entry{}, false
+}
+
+// FillGapWithTransport proposes a reserved no-op command for a missing slot
+// through the supplied transport.
+func (l *Leader) FillGapWithTransport(cluster *Cluster, transport Transport, slot int) (Entry, bool) {
+	return l.ProposeWithTransport(cluster, transport, slot, NoOpCommand)
 }
 
 func (l *Leader) prepareOnce(cluster *Cluster, transport Transport) bool {
