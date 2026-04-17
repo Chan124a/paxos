@@ -52,6 +52,14 @@ func (s *SliceStateMachine) Applied() []AppliedCommand {
 	return out
 }
 
+// Restore replaces the applied history with a previously persisted snapshot.
+func (s *SliceStateMachine) Restore(applied []AppliedCommand) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.applied = make([]AppliedCommand, len(applied))
+	copy(s.applied, applied)
+}
+
 // slotState stores the promise and accepted value tracked for one log slot.
 //
 // In this simplified implementation, the same structure is also reused for the
@@ -360,6 +368,46 @@ type clusterState struct {
 	replicas []*Replica
 }
 
+type persistedClusterState struct {
+	Log map[int]Entry `json:"log"`
+}
+
+type clusterStateStore interface {
+	Load() (persistedClusterState, bool, error)
+	Save(persistedClusterState) error
+}
+
+type fileClusterStateStore struct {
+	path string
+}
+
+func (s *fileClusterStateStore) Load() (persistedClusterState, bool, error) {
+	data, err := os.ReadFile(s.path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return persistedClusterState{}, false, nil
+		}
+		return persistedClusterState{}, false, err
+	}
+
+	var state persistedClusterState
+	if err := json.Unmarshal(data, &state); err != nil {
+		return persistedClusterState{}, false, err
+	}
+	return state, true, nil
+}
+
+func (s *fileClusterStateStore) Save(state persistedClusterState) error {
+	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(s.path, data, 0o644)
+}
+
 // Transport abstracts message delivery between Multi-Paxos roles.
 //
 // The default implementation forwards requests inside the current process, but
@@ -418,6 +466,7 @@ type Cluster struct {
 
 	startOnce sync.Once
 	inbox     chan any
+	store     clusterStateStore
 }
 
 // NewCluster creates a cluster containing one acceptor per supplied ID.
@@ -427,6 +476,14 @@ func NewCluster(ids ...string) *Cluster {
 		acceptors = append(acceptors, NewAcceptor(id))
 	}
 	return &Cluster{Acceptors: acceptors}
+}
+
+// NewPersistentCluster creates a cluster whose chosen log is backed by a file.
+func NewPersistentCluster(path string, acceptors ...*Acceptor) *Cluster {
+	return &Cluster{
+		Acceptors: acceptors,
+		store:     &fileClusterStateStore{path: path},
+	}
 }
 
 // AddReplica registers a replica that should receive learned log entries.
@@ -475,13 +532,14 @@ func (c *Cluster) ensureLoop() {
 }
 
 func (c *Cluster) loop() {
-	state := clusterState{log: make(map[int]Entry)}
+	state := c.loadState()
 	for msg := range c.inbox {
 		switch req := msg.(type) {
 		case learnRequest:
 			if _, exists := state.log[req.slot]; !exists {
 				entry := Entry{Slot: req.slot, Proposal: req.proposal, Command: req.command}
 				state.log[req.slot] = entry
+				c.saveState(state)
 				for _, replica := range state.replicas {
 					replica.Learn(entry)
 				}
@@ -500,6 +558,33 @@ func (c *Cluster) loop() {
 			entry, ok := state.log[req.slot]
 			req.resp <- getEntryResponse{entry: entry, ok: ok}
 		}
+	}
+}
+
+func (c *Cluster) loadState() clusterState {
+	if c.store == nil {
+		return clusterState{log: make(map[int]Entry)}
+	}
+	persisted, ok, err := c.store.Load()
+	if err != nil {
+		panic(fmt.Sprintf("multipaxos cluster failed to load persisted state: %v", err))
+	}
+	if !ok || persisted.Log == nil {
+		return clusterState{log: make(map[int]Entry)}
+	}
+	return clusterState{log: persisted.Log}
+}
+
+func (c *Cluster) saveState(state clusterState) {
+	if c.store == nil {
+		return
+	}
+	logCopy := make(map[int]Entry, len(state.log))
+	for slot, entry := range state.log {
+		logCopy[slot] = entry
+	}
+	if err := c.store.Save(persistedClusterState{Log: logCopy}); err != nil {
+		panic(fmt.Sprintf("multipaxos cluster failed to persist state: %v", err))
 	}
 }
 
@@ -814,6 +899,48 @@ type replicaState struct {
 	commitIndex int
 }
 
+type persistedReplicaState struct {
+	Learned     map[int]Entry    `json:"learned"`
+	CommitIndex int              `json:"commit_index"`
+	Applied     []AppliedCommand `json:"applied"`
+}
+
+type replicaStateStore interface {
+	Load() (persistedReplicaState, bool, error)
+	Save(persistedReplicaState) error
+}
+
+type fileReplicaStateStore struct {
+	path string
+}
+
+func (s *fileReplicaStateStore) Load() (persistedReplicaState, bool, error) {
+	data, err := os.ReadFile(s.path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return persistedReplicaState{}, false, nil
+		}
+		return persistedReplicaState{}, false, err
+	}
+
+	var state persistedReplicaState
+	if err := json.Unmarshal(data, &state); err != nil {
+		return persistedReplicaState{}, false, err
+	}
+	return state, true, nil
+}
+
+func (s *fileReplicaStateStore) Save(state persistedReplicaState) error {
+	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(s.path, data, 0o644)
+}
+
 // Replica receives learned log entries and applies them to a state machine in slot order.
 type Replica struct {
 	ID string
@@ -822,11 +949,23 @@ type Replica struct {
 
 	startOnce sync.Once
 	inbox     chan any
+	store     replicaStateStore
 }
 
 // NewReplica creates a replica bound to the supplied state machine.
 func NewReplica(id string, stateMachine StateMachine) *Replica {
 	return &Replica{ID: id, stateMachine: stateMachine}
+}
+
+// NewPersistentReplica creates a replica backed by a file on disk.
+//
+// Learned entries, commit index, and applied command history are restored on restart.
+func NewPersistentReplica(id string, path string, stateMachine StateMachine) *Replica {
+	return &Replica{
+		ID:           id,
+		stateMachine: stateMachine,
+		store:        &fileReplicaStateStore{path: path},
+	}
 }
 
 // Learn delivers one learned entry to the replica.
@@ -854,16 +993,14 @@ func (r *Replica) ensureLoop() {
 }
 
 func (r *Replica) loop() {
-	state := replicaState{
-		learned:     make(map[int]Entry),
-		commitIndex: 0,
-	}
+	state := r.loadState()
 	for msg := range r.inbox {
 		switch req := msg.(type) {
 		case replicaLearnRequest:
 			if _, exists := state.learned[req.entry.Slot]; !exists {
 				state.learned[req.entry.Slot] = req.entry
 				state.applyReady(r.stateMachine)
+				r.saveState(state)
 			}
 			req.done <- struct{}{}
 		case replicaSnapshotRequest:
@@ -872,6 +1009,51 @@ func (r *Replica) loop() {
 				Applied:     snapshotApplied(r.stateMachine),
 			}
 		}
+	}
+}
+
+func (r *Replica) loadState() replicaState {
+	if r.store == nil {
+		return replicaState{
+			learned:     make(map[int]Entry),
+			commitIndex: 0,
+		}
+	}
+	persisted, ok, err := r.store.Load()
+	if err != nil {
+		panic(fmt.Sprintf("replica %s failed to load persisted state: %v", r.ID, err))
+	}
+	if !ok {
+		return replicaState{
+			learned:     make(map[int]Entry),
+			commitIndex: 0,
+		}
+	}
+	restoreApplied(r.stateMachine, persisted.Applied)
+	if persisted.Learned == nil {
+		persisted.Learned = make(map[int]Entry)
+	}
+	return replicaState{
+		learned:     persisted.Learned,
+		commitIndex: persisted.CommitIndex,
+	}
+}
+
+func (r *Replica) saveState(state replicaState) {
+	if r.store == nil {
+		return
+	}
+	learned := make(map[int]Entry, len(state.learned))
+	for slot, entry := range state.learned {
+		learned[slot] = entry
+	}
+	persisted := persistedReplicaState{
+		Learned:     learned,
+		CommitIndex: state.commitIndex,
+		Applied:     snapshotApplied(r.stateMachine),
+	}
+	if err := r.store.Save(persisted); err != nil {
+		panic(fmt.Sprintf("replica %s failed to persist state: %v", r.ID, err))
 	}
 }
 
@@ -895,6 +1077,13 @@ func snapshotApplied(stateMachine StateMachine) []AppliedCommand {
 		return sm.Applied()
 	default:
 		return nil
+	}
+}
+
+func restoreApplied(stateMachine StateMachine, applied []AppliedCommand) {
+	switch sm := stateMachine.(type) {
+	case interface{ Restore([]AppliedCommand) }:
+		sm.Restore(applied)
 	}
 }
 

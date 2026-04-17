@@ -415,3 +415,93 @@ func TestReplicaRecoversHistoricalLogOnLateJoin(t *testing.T) {
 		t.Fatalf("expected recovered slot order [1,2], got %+v", applied)
 	}
 }
+
+func TestPersistentClusterRestoresChosenLogAfterRestart(t *testing.T) {
+	dir := t.TempDir()
+	clusterPath := filepath.Join(dir, "cluster.json")
+	a1 := NewPersistentAcceptor("a1", filepath.Join(dir, "a1.json"))
+	a2 := NewPersistentAcceptor("a2", filepath.Join(dir, "a2.json"))
+	a3 := NewPersistentAcceptor("a3", filepath.Join(dir, "a3.json"))
+
+	cluster := NewPersistentCluster(clusterPath, a1, a2, a3)
+	leader := NewLeader("leader-1")
+	entry1, ok := leader.Propose(cluster, 1, "set x=1")
+	if !ok {
+		t.Fatal("slot 1 proposal should succeed")
+	}
+	entry2, ok := leader.Propose(cluster, 2, "set y=2")
+	if !ok {
+		t.Fatal("slot 2 proposal should succeed")
+	}
+
+	restartedCluster := NewPersistentCluster(
+		clusterPath,
+		NewPersistentAcceptor("a1", filepath.Join(dir, "a1.json")),
+		NewPersistentAcceptor("a2", filepath.Join(dir, "a2.json")),
+		NewPersistentAcceptor("a3", filepath.Join(dir, "a3.json")),
+	)
+	log := restartedCluster.Log()
+	t.Logf("entries before restart: %+v %+v", entry1, entry2)
+	t.Logf("restored cluster log: %+v", log)
+	if len(log) != 2 {
+		t.Fatalf("expected restored cluster log length 2, got %d", len(log))
+	}
+	if log[0].Slot != 1 || log[1].Slot != 2 {
+		t.Fatalf("expected restored slot order [1,2], got %+v", log)
+	}
+}
+
+func TestPersistentReplicaRestoresCommitStateAfterRestart(t *testing.T) {
+	dir := t.TempDir()
+	clusterPath := filepath.Join(dir, "cluster.json")
+	replicaPath := filepath.Join(dir, "replica.json")
+	a1 := NewPersistentAcceptor("a1", filepath.Join(dir, "a1.json"))
+	a2 := NewPersistentAcceptor("a2", filepath.Join(dir, "a2.json"))
+	a3 := NewPersistentAcceptor("a3", filepath.Join(dir, "a3.json"))
+
+	cluster := NewPersistentCluster(clusterPath, a1, a2, a3)
+	stateMachine := &SliceStateMachine{}
+	replica := NewPersistentReplica("r1", replicaPath, stateMachine)
+	cluster.AddReplica(replica)
+
+	leader := NewLeader("leader-1")
+	if _, ok := leader.Propose(cluster, 1, "cmd-1"); !ok {
+		t.Fatal("slot 1 proposal should succeed")
+	}
+	if _, ok := leader.Propose(cluster, 2, "cmd-2"); !ok {
+		t.Fatal("slot 2 proposal should succeed")
+	}
+
+	restartedStateMachine := &SliceStateMachine{}
+	restartedReplica := NewPersistentReplica("r1", replicaPath, restartedStateMachine)
+	commitIndex, applied := restartedReplica.Snapshot()
+	t.Logf("restored replica before rejoin: commitIndex=%d applied=%+v", commitIndex, applied)
+	if commitIndex != 2 {
+		t.Fatalf("expected restored commit index 2, got %d", commitIndex)
+	}
+	if len(applied) != 2 {
+		t.Fatalf("expected restored applied length 2, got %d", len(applied))
+	}
+
+	restartedCluster := NewPersistentCluster(
+		clusterPath,
+		NewPersistentAcceptor("a1", filepath.Join(dir, "a1.json")),
+		NewPersistentAcceptor("a2", filepath.Join(dir, "a2.json")),
+		NewPersistentAcceptor("a3", filepath.Join(dir, "a3.json")),
+	)
+	restartedCluster.AddReplica(restartedReplica)
+
+	leader2 := NewLeader("leader-2")
+	if _, ok := leader2.Propose(restartedCluster, 3, "cmd-3"); !ok {
+		t.Fatal("slot 3 proposal should succeed after replica restart")
+	}
+
+	commitIndex, applied = restartedReplica.Snapshot()
+	t.Logf("restored replica after new slot: commitIndex=%d applied=%+v", commitIndex, applied)
+	if commitIndex != 3 {
+		t.Fatalf("expected commit index 3 after restart and new slot, got %d", commitIndex)
+	}
+	if len(applied) != 3 || applied[2].Command != "cmd-3" {
+		t.Fatalf("unexpected applied history after restart: %+v", applied)
+	}
+}
