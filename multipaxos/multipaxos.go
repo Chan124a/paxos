@@ -2,6 +2,7 @@ package multipaxos
 
 import (
 	"fmt"
+	"sync"
 
 	"consensus/paxos"
 )
@@ -26,27 +27,56 @@ type slotState struct {
 	hasAccepted      bool
 }
 
+type prepareRequest struct {
+	id   paxos.ProposalID
+	resp chan bool
+}
+
+type acceptRequest struct {
+	slot  int
+	id    paxos.ProposalID
+	value any
+	resp  chan bool
+}
+
+type acceptedRequest struct {
+	slot int
+	resp chan acceptedResponse
+}
+
+type acceptedResponse struct {
+	proposal paxos.ProposalID
+	value    any
+	ok       bool
+}
+
+type acceptorState struct {
+	slots map[int]*slotState
+}
+
 // Acceptor stores the acceptor state required by Multi-Paxos.
 //
 // State is tracked per slot so different log positions can be chosen
 // independently, while slot 0 is used here as simplified metadata for the
 // leader-level promise established during prepare.
 type Acceptor struct {
-	ID    string
-	slots map[int]*slotState
+	ID string
+
+	startOnce sync.Once
+	inbox     chan any
 }
 
 // NewAcceptor creates an acceptor with empty per-slot state.
 func NewAcceptor(id string) *Acceptor {
-	return &Acceptor{ID: id, slots: make(map[int]*slotState)}
+	return &Acceptor{ID: id}
 }
 
 // slot returns the state bucket for the given slot, creating it on first use.
-func (a *Acceptor) slot(slot int) *slotState {
-	state, ok := a.slots[slot]
+func (s *acceptorState) slot(slot int) *slotState {
+	state, ok := s.slots[slot]
 	if !ok {
 		state = &slotState{}
-		a.slots[slot] = state
+		s.slots[slot] = state
 	}
 	return state
 }
@@ -57,7 +87,56 @@ func (a *Acceptor) slot(slot int) *slotState {
 // reuse the same active proposal for later slots without repeating phase 1 for
 // every slot.
 func (a *Acceptor) Prepare(id paxos.ProposalID) bool {
-	meta := a.slot(0)
+	a.ensureLoop()
+	resp := make(chan bool, 1)
+	a.inbox <- prepareRequest{id: id, resp: resp}
+	return <-resp
+}
+
+// Accept handles a phase-2 request for one log slot.
+//
+// The request succeeds only if neither the leader-level promise nor the
+// slot-specific promise has already advanced beyond the supplied proposal.
+func (a *Acceptor) Accept(slot int, id paxos.ProposalID, value any) bool {
+	a.ensureLoop()
+	resp := make(chan bool, 1)
+	a.inbox <- acceptRequest{slot: slot, id: id, value: value, resp: resp}
+	return <-resp
+}
+
+// Accepted returns the accepted proposal and value for a slot, if any.
+func (a *Acceptor) Accepted(slot int) (paxos.ProposalID, any, bool) {
+	a.ensureLoop()
+	resp := make(chan acceptedResponse, 1)
+	a.inbox <- acceptedRequest{slot: slot, resp: resp}
+	result := <-resp
+	return result.proposal, result.value, result.ok
+}
+
+func (a *Acceptor) ensureLoop() {
+	a.startOnce.Do(func() {
+		a.inbox = make(chan any)
+		go a.loop()
+	})
+}
+
+func (a *Acceptor) loop() {
+	state := acceptorState{slots: make(map[int]*slotState)}
+	for msg := range a.inbox {
+		switch req := msg.(type) {
+		case prepareRequest:
+			req.resp <- state.handlePrepare(req.id)
+		case acceptRequest:
+			req.resp <- state.handleAccept(req.slot, req.id, req.value)
+		case acceptedRequest:
+			proposal, value, ok := state.handleAccepted(req.slot)
+			req.resp <- acceptedResponse{proposal: proposal, value: value, ok: ok}
+		}
+	}
+}
+
+func (s *acceptorState) handlePrepare(id paxos.ProposalID) bool {
+	meta := s.slot(0)
 	if meta.hasPromise && meta.promised.Greater(id) {
 		return false
 	}
@@ -66,19 +145,15 @@ func (a *Acceptor) Prepare(id paxos.ProposalID) bool {
 	return true
 }
 
-// Accept handles a phase-2 request for one log slot.
-//
-// The request succeeds only if neither the leader-level promise nor the
-// slot-specific promise has already advanced beyond the supplied proposal.
-func (a *Acceptor) Accept(slot int, id paxos.ProposalID, value any) bool {
-	meta := a.slot(0)
+func (s *acceptorState) handleAccept(slot int, id paxos.ProposalID, value any) bool {
+	meta := s.slot(0)
 	if meta.hasPromise && meta.promised.Greater(id) {
 		return false
 	}
 	meta.promised = id
 	meta.hasPromise = true
 
-	state := a.slot(slot)
+	state := s.slot(slot)
 	if state.hasPromise && state.promised.Greater(id) {
 		return false
 	}
@@ -91,13 +166,37 @@ func (a *Acceptor) Accept(slot int, id paxos.ProposalID, value any) bool {
 	return true
 }
 
-// Accepted returns the accepted proposal and value for a slot, if any.
-func (a *Acceptor) Accepted(slot int) (paxos.ProposalID, any, bool) {
-	state := a.slot(slot)
+func (s *acceptorState) handleAccepted(slot int) (paxos.ProposalID, any, bool) {
+	state := s.slot(slot)
 	if !state.hasAccepted {
 		return paxos.ProposalID{}, nil, false
 	}
 	return state.acceptedProposal, state.acceptedValue, true
+}
+
+type learnRequest struct {
+	slot     int
+	proposal paxos.ProposalID
+	command  any
+	done     chan struct{}
+}
+
+type logRequest struct {
+	resp chan []Entry
+}
+
+type getEntryRequest struct {
+	slot int
+	resp chan getEntryResponse
+}
+
+type getEntryResponse struct {
+	entry Entry
+	ok    bool
+}
+
+type clusterState struct {
+	log map[int]Entry
 }
 
 // Cluster is a small in-memory harness for coordinating Multi-Paxos acceptors.
@@ -106,7 +205,9 @@ func (a *Acceptor) Accepted(slot int) (paxos.ProposalID, any, bool) {
 // each slot.
 type Cluster struct {
 	Acceptors []*Acceptor
-	log       map[int]Entry
+
+	startOnce sync.Once
+	inbox     chan any
 }
 
 // NewCluster creates a cluster containing one acceptor per supplied ID.
@@ -115,7 +216,7 @@ func NewCluster(ids ...string) *Cluster {
 	for _, id := range ids {
 		acceptors = append(acceptors, NewAcceptor(id))
 	}
-	return &Cluster{Acceptors: acceptors, log: make(map[int]Entry)}
+	return &Cluster{Acceptors: acceptors}
 }
 
 // quorum returns the minimum number of acceptors required for a majority.
@@ -126,17 +227,56 @@ func (c *Cluster) quorum() int {
 // learn records a chosen entry for the slot if the cluster has not already
 // stored one.
 func (c *Cluster) learn(slot int, proposal paxos.ProposalID, command any) {
-	if _, exists := c.log[slot]; exists {
-		return
-	}
-	c.log[slot] = Entry{Slot: slot, Proposal: proposal, Command: command}
+	c.ensureLoop()
+	done := make(chan struct{}, 1)
+	c.inbox <- learnRequest{slot: slot, proposal: proposal, command: command, done: done}
+	<-done
 }
 
 // Log returns a slot-ordered snapshot of the chosen log entries.
 func (c *Cluster) Log() []Entry {
-	entries := make([]Entry, 0, len(c.log))
-	for slot, entry := range c.log {
-		entry.Slot = slot
+	c.ensureLoop()
+	resp := make(chan []Entry, 1)
+	c.inbox <- logRequest{resp: resp}
+	return <-resp
+}
+
+func (c *Cluster) getEntry(slot int) (Entry, bool) {
+	c.ensureLoop()
+	resp := make(chan getEntryResponse, 1)
+	c.inbox <- getEntryRequest{slot: slot, resp: resp}
+	result := <-resp
+	return result.entry, result.ok
+}
+
+func (c *Cluster) ensureLoop() {
+	c.startOnce.Do(func() {
+		c.inbox = make(chan any)
+		go c.loop()
+	})
+}
+
+func (c *Cluster) loop() {
+	state := clusterState{log: make(map[int]Entry)}
+	for msg := range c.inbox {
+		switch req := msg.(type) {
+		case learnRequest:
+			if _, exists := state.log[req.slot]; !exists {
+				state.log[req.slot] = Entry{Slot: req.slot, Proposal: req.proposal, Command: req.command}
+			}
+			req.done <- struct{}{}
+		case logRequest:
+			req.resp <- state.snapshot()
+		case getEntryRequest:
+			entry, ok := state.log[req.slot]
+			req.resp <- getEntryResponse{entry: entry, ok: ok}
+		}
+	}
+}
+
+func (s *clusterState) snapshot() []Entry {
+	entries := make([]Entry, 0, len(s.log))
+	for _, entry := range s.log {
 		entries = append(entries, entry)
 	}
 	for i := 0; i < len(entries); i++ {
@@ -179,9 +319,16 @@ func (l *Leader) nextProposal() paxos.ProposalID {
 // subsequent slot proposals.
 func (l *Leader) Prepare(cluster *Cluster) bool {
 	id := l.nextProposal()
-	ok := 0
+	respCh := make(chan bool, len(cluster.Acceptors))
 	for _, acceptor := range cluster.Acceptors {
-		if acceptor.Prepare(id) {
+		go func(acceptor *Acceptor) {
+			respCh <- acceptor.Prepare(id)
+		}(acceptor)
+	}
+
+	ok := 0
+	for range cluster.Acceptors {
+		if <-respCh {
 			ok++
 		}
 	}
@@ -205,31 +352,52 @@ func (l *Leader) Propose(cluster *Cluster, slot int, command any) (Entry, bool) 
 		}
 	}
 
+	type slotAccepted struct {
+		proposal paxos.ProposalID
+		value    any
+		ok       bool
+	}
+
+	acceptedCh := make(chan slotAccepted, len(cluster.Acceptors))
+	for _, acceptor := range cluster.Acceptors {
+		go func(acceptor *Acceptor) {
+			proposal, acceptedValue, ok := acceptor.Accepted(slot)
+			acceptedCh <- slotAccepted{proposal: proposal, value: acceptedValue, ok: ok}
+		}(acceptor)
+	}
+
 	value := command
 	var maxAccepted paxos.ProposalID
 	var hasAccepted bool
-	for _, acceptor := range cluster.Acceptors {
-		proposal, acceptedValue, ok := acceptor.Accepted(slot)
-		if ok && (!hasAccepted || proposal.Greater(maxAccepted)) {
-			maxAccepted = proposal
-			value = acceptedValue
+	for range cluster.Acceptors {
+		accepted := <-acceptedCh
+		if accepted.ok && (!hasAccepted || accepted.proposal.Greater(maxAccepted)) {
+			maxAccepted = accepted.proposal
+			value = accepted.value
 			hasAccepted = true
 		}
 	}
 
-	accepted := 0
+	respCh := make(chan bool, len(cluster.Acceptors))
 	for _, acceptor := range cluster.Acceptors {
-		if acceptor.Accept(slot, l.ActiveProposal, value) {
-			accepted++
+		go func(acceptor *Acceptor) {
+			respCh <- acceptor.Accept(slot, l.ActiveProposal, value)
+		}(acceptor)
+	}
+
+	acceptedCount := 0
+	for range cluster.Acceptors {
+		if <-respCh {
+			acceptedCount++
 		}
 	}
-	if accepted < cluster.quorum() {
+	if acceptedCount < cluster.quorum() {
 		return Entry{}, false
 	}
 
 	cluster.learn(slot, l.ActiveProposal, value)
-	entry := cluster.log[slot]
-	return entry, true
+	entry, ok := cluster.getEntry(slot)
+	return entry, ok
 }
 
 // String returns a compact description of the leader state.

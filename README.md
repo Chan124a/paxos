@@ -1,6 +1,6 @@
 # Consensus Examples in Go
 
-English version: [README.en.md](/Users/cpd/my_code/AI_code/test/README.en.md:1)
+English version: [README.en.md](/Users/cpd/my_code/AI_code/PaxosAndMultiPaxos/README.en.md:1)
 
 这个项目用 Go 实现了两份教学型共识算法代码：
 
@@ -9,12 +9,13 @@ English version: [README.en.md](/Users/cpd/my_code/AI_code/test/README.en.md:1)
 
 目标是用尽量少的代码，把算法核心流程讲清楚，并保持可以直接运行和测试。
 
-这不是生产级分布式系统实现。当前代码全部基于内存对象调用，不包含真实网络通信、磁盘持久化、故障恢复、选举超时或状态机复制框架。
+这不是生产级分布式系统实现。当前代码已经改成基于 `goroutine + channel` 的消息驱动模型，用 actor 风格的事件循环维护节点状态；但它仍然没有真实网络通信、磁盘持久化、故障恢复、选举超时或完整的状态机复制框架。
 
 ## 项目内容
 
 - `paxos/`：单值 Paxos 实现
 - `multipaxos/`：Multi-Paxos 实现
+- `cmd/`：可直接运行的示例程序
 - `go.mod`：Go module 定义
 
 ## 目录结构
@@ -52,7 +53,7 @@ English version: [README.en.md](/Users/cpd/my_code/AI_code/test/README.en.md:1)
 
 代码入口：
 
-- `Proposer.Run(...)`：[paxos/paxos.go](/Users/cpd/my_code/AI_code/test/paxos/paxos.go:119)
+- `Proposer.Run(...)`：[paxos/paxos.go](/Users/cpd/my_code/AI_code/PaxosAndMultiPaxos/paxos/paxos.go:236)
 
 ### Multi-Paxos
 
@@ -66,15 +67,15 @@ English version: [README.en.md](/Users/cpd/my_code/AI_code/test/README.en.md:1)
 
 代码入口：
 
-- `Leader.Prepare(...)`：[multipaxos/multipaxos.go](/Users/cpd/my_code/AI_code/test/multipaxos/multipaxos.go:147)
-- `Leader.Propose(...)`：[multipaxos/multipaxos.go](/Users/cpd/my_code/AI_code/test/multipaxos/multipaxos.go:164)
+- `Leader.Prepare(...)`：[multipaxos/multipaxos.go](/Users/cpd/my_code/AI_code/PaxosAndMultiPaxos/multipaxos/multipaxos.go:289)
+- `Leader.Propose(...)`：[multipaxos/multipaxos.go](/Users/cpd/my_code/AI_code/PaxosAndMultiPaxos/multipaxos/multipaxos.go:315)
 
 ## 设计取舍
 
 为了突出主流程，当前实现刻意做了简化：
 
-- 不做网络消息传递，直接对象调用
-- 不做并发控制
+- 节点内部通过 `goroutine + channel` 串行处理消息，但不实现真实网络传输
+- 消息交互仍发生在单进程内，不模拟延迟、丢包、乱序或网络分区
 - 不做 proposal 冲突后的自动重试
 - 不做崩溃恢复和持久化
 - 不做成员变更
@@ -83,7 +84,7 @@ English version: [README.en.md](/Users/cpd/my_code/AI_code/test/README.en.md:1)
 
 - 学习 Paxos / Multi-Paxos 的核心机制
 - 做面试或教学演示
-- 作为后续扩展成 goroutine/channel 或 RPC 版本的基础
+- 作为后续扩展成 RPC 或可插拔网络层版本的基础
 
 ## 快速开始
 
@@ -194,6 +195,12 @@ leader state: leader(leader-1, proposal=1/leader-1)
 - `Acceptor`
 - `Learner`
 
+当前实现方式：
+
+- `Acceptor` 和 `Learner` 都运行在各自 goroutine 中
+- 外部通过 channel 发送 `Prepare`、`Accept`、`Learn` 等消息
+- `Proposer` 并发向多个 acceptor 发请求，再统计 quorum
+
 执行流程：
 
 1. `Proposer` 发起 `Prepare`
@@ -204,11 +211,17 @@ leader state: leader(leader-1, proposal=1/leader-1)
 
 更详细说明见：
 
-- [paxos/README.md](/Users/cpd/my_code/AI_code/test/paxos/README.md:1)
+- [paxos/README.md](/Users/cpd/my_code/AI_code/PaxosAndMultiPaxos/paxos/README.md:1)
 
 ### Multi-Paxos
 
 `multipaxos` 包增加了日志 slot 和稳定 leader 的概念。
+
+当前实现方式：
+
+- `Acceptor` 通过 goroutine + inbox channel 串行处理每个 slot 的状态
+- `Cluster` 也通过消息循环维护 chosen log
+- `Leader` 并发向 acceptor 发送 prepare / accept / accepted 查询，再汇总多数派结果
 
 执行流程：
 
@@ -219,7 +232,7 @@ leader state: leader(leader-1, proposal=1/leader-1)
 
 更详细说明见：
 
-- [multipaxos/README.md](/Users/cpd/my_code/AI_code/test/multipaxos/README.md:1)
+- [multipaxos/README.md](/Users/cpd/my_code/AI_code/PaxosAndMultiPaxos/multipaxos/README.md:1)
 
 ## 最小示例
 
@@ -256,7 +269,7 @@ fmt.Println(cluster.Log())
 
 如果你想把这个项目继续往“更接近真实系统”的方向推进，可以按这个顺序扩展：
 
-1. 用 goroutine + channel 改造成消息驱动版本
+1. 抽象出显式 `Transport` 层，替代当前进程内 channel 直连
 2. 给 acceptor 增加持久化状态
 3. 给 proposer/leader 增加超时、重试和 backoff
 4. 为 Multi-Paxos 增加 replica 和状态机 apply

@@ -1,6 +1,9 @@
 package paxos
 
-import "fmt"
+import (
+	"fmt"
+	"sync"
+)
 
 // ProposalID identifies a Paxos proposal.
 //
@@ -41,6 +44,25 @@ type acceptedValue struct {
 	Value    any
 }
 
+type acceptorState struct {
+	promised   ProposalID
+	hasPromise bool
+
+	accepted    acceptedValue
+	hasAccepted bool
+}
+
+type prepareRequest struct {
+	id   ProposalID
+	resp chan Promise
+}
+
+type acceptRequest struct {
+	id    ProposalID
+	value any
+	resp  chan bool
+}
+
 // Acceptor stores the acceptor state for a single Paxos instance.
 //
 // It tracks the highest proposal it has promised not to go below and, if any,
@@ -48,11 +70,8 @@ type acceptedValue struct {
 type Acceptor struct {
 	ID string
 
-	promised   ProposalID
-	hasPromise bool
-
-	accepted    acceptedValue
-	hasAccepted bool
+	startOnce sync.Once
+	inbox     chan any
 }
 
 // Promise is the response returned by an acceptor during phase 1.
@@ -74,20 +93,10 @@ type Promise struct {
 // If the acceptor has not already promised a higher proposal, it records the
 // new promise and returns any previously accepted value.
 func (a *Acceptor) Prepare(id ProposalID) Promise {
-	if a.hasPromise && a.promised.Greater(id) {
-		return Promise{OK: false, Promised: a.promised}
-	}
-
-	a.promised = id
-	a.hasPromise = true
-
-	resp := Promise{OK: true, Promised: a.promised}
-	if a.hasAccepted {
-		resp.AcceptedProposal = a.accepted.Proposal
-		resp.AcceptedValue = a.accepted.Value
-		resp.HasAccepted = true
-	}
-	return resp
+	a.ensureLoop()
+	resp := make(chan Promise, 1)
+	a.inbox <- prepareRequest{id: id, resp: resp}
+	return <-resp
 }
 
 // Accept handles a phase-2 accept request for the given proposal and value.
@@ -95,36 +104,135 @@ func (a *Acceptor) Prepare(id ProposalID) Promise {
 // The request succeeds unless the acceptor has already promised a strictly
 // higher proposal.
 func (a *Acceptor) Accept(id ProposalID, value any) bool {
-	if a.hasPromise && a.promised.Greater(id) {
+	a.ensureLoop()
+	resp := make(chan bool, 1)
+	a.inbox <- acceptRequest{id: id, value: value, resp: resp}
+	return <-resp
+}
+
+func (a *Acceptor) ensureLoop() {
+	a.startOnce.Do(func() {
+		a.inbox = make(chan any)
+		go a.loop()
+	})
+}
+
+func (a *Acceptor) loop() {
+	state := acceptorState{}
+	for msg := range a.inbox {
+		switch req := msg.(type) {
+		case prepareRequest:
+			req.resp <- state.handlePrepare(req.id)
+		case acceptRequest:
+			req.resp <- state.handleAccept(req.id, req.value)
+		}
+	}
+}
+
+func (s *acceptorState) handlePrepare(id ProposalID) Promise {
+	if s.hasPromise && s.promised.Greater(id) {
+		return Promise{OK: false, Promised: s.promised}
+	}
+
+	s.promised = id
+	s.hasPromise = true
+
+	resp := Promise{OK: true, Promised: s.promised}
+	if s.hasAccepted {
+		resp.AcceptedProposal = s.accepted.Proposal
+		resp.AcceptedValue = s.accepted.Value
+		resp.HasAccepted = true
+	}
+	return resp
+}
+
+func (s *acceptorState) handleAccept(id ProposalID, value any) bool {
+	if s.hasPromise && s.promised.Greater(id) {
 		return false
 	}
 
-	a.promised = id
-	a.hasPromise = true
-	a.accepted = acceptedValue{Proposal: id, Value: value}
-	a.hasAccepted = true
+	s.promised = id
+	s.hasPromise = true
+	s.accepted = acceptedValue{Proposal: id, Value: value}
+	s.hasAccepted = true
 	return true
+}
+
+type learnerState struct {
+	chosenValue    any
+	chosenProposal ProposalID
+	chosen         bool
+}
+
+type learnRequest struct {
+	id    ProposalID
+	value any
+	done  chan struct{}
+}
+
+type learnerSnapshot struct {
+	ChosenValue    any
+	ChosenProposal ProposalID
+	Chosen         bool
+}
+
+type learnerSnapshotRequest struct {
+	resp chan learnerSnapshot
 }
 
 // Learner stores the chosen result once a quorum has accepted a value.
 //
 // This implementation keeps only the first chosen value for the instance.
 type Learner struct {
-	ChosenValue    any
-	ChosenProposal ProposalID
-	Chosen         bool
+	startOnce sync.Once
+	inbox     chan any
 }
 
 // Learn records the chosen proposal and value.
 //
 // Once a value is marked chosen, later calls are ignored.
 func (l *Learner) Learn(id ProposalID, value any) {
-	if l.Chosen {
-		return
+	l.ensureLoop()
+	done := make(chan struct{}, 1)
+	l.inbox <- learnRequest{id: id, value: value, done: done}
+	<-done
+}
+
+// Snapshot returns the learner's current chosen state.
+func (l *Learner) Snapshot() (ProposalID, any, bool) {
+	l.ensureLoop()
+	resp := make(chan learnerSnapshot, 1)
+	l.inbox <- learnerSnapshotRequest{resp: resp}
+	snapshot := <-resp
+	return snapshot.ChosenProposal, snapshot.ChosenValue, snapshot.Chosen
+}
+
+func (l *Learner) ensureLoop() {
+	l.startOnce.Do(func() {
+		l.inbox = make(chan any)
+		go l.loop()
+	})
+}
+
+func (l *Learner) loop() {
+	state := learnerState{}
+	for msg := range l.inbox {
+		switch req := msg.(type) {
+		case learnRequest:
+			if !state.chosen {
+				state.chosenProposal = req.id
+				state.chosenValue = req.value
+				state.chosen = true
+			}
+			req.done <- struct{}{}
+		case learnerSnapshotRequest:
+			req.resp <- learnerSnapshot{
+				ChosenProposal: state.chosenProposal,
+				ChosenValue:    state.chosenValue,
+				Chosen:         state.chosen,
+			}
+		}
 	}
-	l.ChosenProposal = id
-	l.ChosenValue = value
-	l.Chosen = true
 }
 
 // Proposer drives a single-value Paxos round.
@@ -158,9 +266,16 @@ func (p *Proposer) Run(acceptors []*Acceptor, learner *Learner, proposed any) (P
 	id := p.nextProposalID()
 	quorum := len(acceptors)/2 + 1
 
-	promises := make([]Promise, 0, len(acceptors))
+	promiseCh := make(chan Promise, len(acceptors))
 	for _, acceptor := range acceptors {
-		promise := acceptor.Prepare(id)
+		go func(acceptor *Acceptor) {
+			promiseCh <- acceptor.Prepare(id)
+		}(acceptor)
+	}
+
+	promises := make([]Promise, 0, len(acceptors))
+	for range acceptors {
+		promise := <-promiseCh
 		if promise.OK {
 			promises = append(promises, promise)
 		}
@@ -180,9 +295,16 @@ func (p *Proposer) Run(acceptors []*Acceptor, learner *Learner, proposed any) (P
 		}
 	}
 
-	accepted := 0
+	acceptCh := make(chan bool, len(acceptors))
 	for _, acceptor := range acceptors {
-		if acceptor.Accept(id, value) {
+		go func(acceptor *Acceptor) {
+			acceptCh <- acceptor.Accept(id, value)
+		}(acceptor)
+	}
+
+	accepted := 0
+	for range acceptors {
+		if <-acceptCh {
 			accepted++
 		}
 	}

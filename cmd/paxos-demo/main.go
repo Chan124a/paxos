@@ -83,10 +83,11 @@ func main() {
 	}
 
 	learner.Learn(proposal, chosenValue)
+	learnedProposal, learnedValue, learned := learner.Snapshot()
 
 	fmt.Println()
 	fmt.Println("[learn]")
-	fmt.Printf("  learner chosen=%t proposal=%s value=%v\n", learner.Chosen, learner.ChosenProposal, learner.ChosenValue)
+	fmt.Printf("  learner chosen=%t proposal=%s value=%v\n", learned, learnedProposal, learnedValue)
 
 	fmt.Println()
 	fmt.Println("[result]")

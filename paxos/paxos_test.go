@@ -23,10 +23,11 @@ func TestSingleValuePaxosChoosesValue(t *testing.T) {
 	if value != "set x=1" {
 		t.Fatalf("unexpected chosen value: %v", value)
 	}
-	if !learner.Chosen || learner.ChosenValue != "set x=1" {
-		t.Fatalf("learner state not updated: %+v", learner)
+	chosenProposal, chosenValue, chosen := learner.Snapshot()
+	if !chosen || chosenValue != "set x=1" {
+		t.Fatalf("learner state not updated: chosen=%t proposal=%s value=%v", chosen, chosenProposal, chosenValue)
 	}
-	t.Logf("learner recorded chosen proposal=%s value=%v", learner.ChosenProposal, learner.ChosenValue)
+	t.Logf("learner recorded chosen proposal=%s value=%v", chosenProposal, chosenValue)
 }
 
 // TestPaxosPreservesPreviouslyAcceptedValue verifies the Paxos safety rule:
