@@ -5,6 +5,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"consensus/simnet"
 )
 
 type countingTransport struct {
@@ -222,5 +224,55 @@ func TestPaxosRetriesAfterPrepareTimeout(t *testing.T) {
 	}
 	if value != "retry-value" {
 		t.Fatalf("unexpected value after retry: %v", value)
+	}
+}
+
+func TestPaxosNetworkTransportHealsPartition(t *testing.T) {
+	network := simnet.NewNetwork()
+	transport := NewNetworkTransport("p1", network)
+	acceptors := []*Acceptor{
+		NewAcceptor("a1"),
+		NewAcceptor("a2"),
+		NewAcceptor("a3"),
+	}
+	proposer := NewProposer("p1")
+	proposer.Retry.MaxRetries = 0
+	learner := &Learner{}
+
+	network.PartitionBidirectional("p1", "a2")
+	network.PartitionBidirectional("p1", "a3")
+	id, _, ok := proposer.RunWithTransport(acceptors, learner, transport, "v1")
+	t.Logf("proposal=%s ok=%t under partition", id, ok)
+	if ok {
+		t.Fatal("proposal should fail while only one acceptor is reachable")
+	}
+
+	network.HealBidirectional("p1", "a2")
+	network.HealBidirectional("p1", "a3")
+	id, value, ok := proposer.RunWithTransport(acceptors, learner, transport, "v1")
+	t.Logf("proposal=%s value=%v ok=%t after heal", id, value, ok)
+	if !ok || value != "v1" {
+		t.Fatalf("expected healed network proposal to succeed with v1, got ok=%t value=%v", ok, value)
+	}
+}
+
+func TestPaxosNetworkTransportSupportsDelayAndReorder(t *testing.T) {
+	network := simnet.NewNetwork()
+	network.SetDefaultDelay(2 * time.Millisecond)
+	network.EnableReordering(3 * time.Millisecond)
+	transport := NewNetworkTransport("p1", network)
+	acceptors := []*Acceptor{
+		NewAcceptor("a1"),
+		NewAcceptor("a2"),
+		NewAcceptor("a3"),
+	}
+	proposer := NewProposer("p1")
+	proposer.Retry.Timeout = 100 * time.Millisecond
+	learner := &Learner{}
+
+	id, value, ok := proposer.RunWithTransport(acceptors, learner, transport, "delayed")
+	t.Logf("proposal=%s value=%v ok=%t with delay+reorder", id, value, ok)
+	if !ok || value != "delayed" {
+		t.Fatalf("expected delayed/reordered network proposal to succeed, got ok=%t value=%v", ok, value)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"consensus/paxos"
+	"consensus/simnet"
 )
 
 type countingTransport struct {
@@ -503,5 +504,60 @@ func TestPersistentReplicaRestoresCommitStateAfterRestart(t *testing.T) {
 	}
 	if len(applied) != 3 || applied[2].Command != "cmd-3" {
 		t.Fatalf("unexpected applied history after restart: %+v", applied)
+	}
+}
+
+func TestMultiPaxosNetworkTransportHealsPartitionAndContinues(t *testing.T) {
+	network := simnet.NewNetwork()
+	transport := NewNetworkTransport("leader-1", network)
+	cluster := NewCluster("a1", "a2", "a3", "a4", "a5")
+	leader := NewLeader("leader-1")
+	leader.Retry.MaxRetries = 0
+
+	network.PartitionBidirectional("leader-1", "a3")
+	network.PartitionBidirectional("leader-1", "a4")
+	network.PartitionBidirectional("leader-1", "a5")
+	entry, ok := leader.ProposeWithTransport(cluster, transport, 1, "cmd-1")
+	t.Logf("entry=%+v ok=%t under majority partition", entry, ok)
+	if ok {
+		t.Fatal("proposal should fail when the leader cannot reach a majority")
+	}
+
+	network.HealBidirectional("leader-1", "a3")
+	network.HealBidirectional("leader-1", "a4")
+	network.HealBidirectional("leader-1", "a5")
+	entry, ok = leader.ProposeWithTransport(cluster, transport, 1, "cmd-1")
+	t.Logf("entry=%+v ok=%t after heal", entry, ok)
+	if !ok || entry.Command != "cmd-1" {
+		t.Fatalf("expected proposal to succeed after heal, got ok=%t entry=%+v", ok, entry)
+	}
+}
+
+func TestMultiPaxosNetworkTransportSupportsDelayAndReorder(t *testing.T) {
+	network := simnet.NewNetwork()
+	network.SetDefaultDelay(2 * time.Millisecond)
+	network.EnableReordering(3 * time.Millisecond)
+	transport := NewNetworkTransport("leader-1", network)
+	cluster := NewCluster("a1", "a2", "a3")
+	stateMachine := &SliceStateMachine{}
+	replica := NewReplica("r1", stateMachine)
+	cluster.AddReplica(replica)
+
+	leader := NewLeader("leader-1")
+	leader.Retry.Timeout = 100 * time.Millisecond
+	entry1, ok := leader.ProposeWithTransport(cluster, transport, 1, "cmd-1")
+	if !ok {
+		t.Fatal("slot 1 should succeed with delayed/reordered transport")
+	}
+	entry2, ok := leader.ProposeWithTransport(cluster, transport, 2, "cmd-2")
+	if !ok {
+		t.Fatal("slot 2 should succeed with delayed/reordered transport")
+	}
+
+	commitIndex, applied := replica.Snapshot()
+	t.Logf("entries with delay+reorder: %+v %+v", entry1, entry2)
+	t.Logf("replica applied with delay+reorder: %+v", applied)
+	if commitIndex != 2 {
+		t.Fatalf("expected commit index 2, got %d", commitIndex)
 	}
 }
