@@ -34,6 +34,10 @@ func (t *countingTransport) SendAccept(target *Acceptor, slot int, id paxos.Prop
 	return t.delegate.SendAccept(target, slot, id, value)
 }
 
+func (t *countingTransport) SendHeartbeat(target *Acceptor, id paxos.ProposalID, leaseDuration time.Duration) bool {
+	return t.delegate.SendHeartbeat(target, id, leaseDuration)
+}
+
 func (t *countingTransport) QueryAccepted(target *Acceptor, slot int) (paxos.ProposalID, any, bool) {
 	t.mu.Lock()
 	t.queryAcceptedCalls++
@@ -74,6 +78,10 @@ func (t *flakyTransport) SendPrepare(target *Acceptor, id paxos.ProposalID) bool
 
 func (t *flakyTransport) SendAccept(target *Acceptor, slot int, id paxos.ProposalID, value any) bool {
 	return t.delegate.SendAccept(target, slot, id, value)
+}
+
+func (t *flakyTransport) SendHeartbeat(target *Acceptor, id paxos.ProposalID, leaseDuration time.Duration) bool {
+	return t.delegate.SendHeartbeat(target, id, leaseDuration)
 }
 
 func (t *flakyTransport) QueryAccepted(target *Acceptor, slot int) (paxos.ProposalID, any, bool) {
@@ -504,6 +512,61 @@ func TestPersistentReplicaRestoresCommitStateAfterRestart(t *testing.T) {
 	}
 	if len(applied) != 3 || applied[2].Command != "cmd-3" {
 		t.Fatalf("unexpected applied history after restart: %+v", applied)
+	}
+}
+
+func TestLeaderHeartbeatKeepsLeaseAlive(t *testing.T) {
+	cluster := NewCluster("a1", "a2", "a3")
+	leader := NewLeader("leader-1")
+	leader.Lease.LeaseDuration = 40 * time.Millisecond
+	leader.Lease.HeartbeatInterval = 10 * time.Millisecond
+	leader.Retry.MaxRetries = 0
+
+	if !leader.Prepare(cluster) {
+		t.Fatal("leader prepare should succeed")
+	}
+	initialProposal := leader.ActiveProposal
+	leader.StartHeartbeats(cluster, InProcessTransport{})
+	defer leader.StopHeartbeats()
+
+	time.Sleep(90 * time.Millisecond)
+	if !leader.IsLeaseActive() {
+		t.Fatal("leader lease should remain active while heartbeats are running")
+	}
+
+	entry, ok := leader.Propose(cluster, 1, "cmd-1")
+	t.Logf("entry after heartbeats: %+v", entry)
+	if !ok {
+		t.Fatal("proposal should succeed with active heartbeat-maintained lease")
+	}
+	if !leader.ActiveProposal.Equal(initialProposal) {
+		t.Fatalf("expected active proposal to stay %s, got %s", initialProposal, leader.ActiveProposal)
+	}
+}
+
+func TestLeaderRepreparesAfterLeaseExpiry(t *testing.T) {
+	cluster := NewCluster("a1", "a2", "a3")
+	leader := NewLeader("leader-1")
+	leader.Lease.LeaseDuration = 20 * time.Millisecond
+	leader.Lease.HeartbeatInterval = 5 * time.Millisecond
+	leader.Retry.MaxRetries = 0
+
+	if !leader.Prepare(cluster) {
+		t.Fatal("leader prepare should succeed")
+	}
+	initialProposal := leader.ActiveProposal
+	time.Sleep(35 * time.Millisecond)
+	if leader.IsLeaseActive() {
+		t.Fatal("lease should expire without heartbeats")
+	}
+
+	entry, ok := leader.Propose(cluster, 1, "cmd-1")
+	t.Logf("entry after lease expiry: %+v", entry)
+	if !ok {
+		t.Fatal("proposal should succeed after re-prepare")
+	}
+	if !leader.ActiveProposal.Greater(initialProposal) {
+		t.Fatalf("expected re-prepare to advance proposal beyond %s, got %s", initialProposal, leader.ActiveProposal)
 	}
 }
 

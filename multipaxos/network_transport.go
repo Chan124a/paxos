@@ -2,6 +2,7 @@ package multipaxos
 
 import (
 	"fmt"
+	"time"
 
 	"consensus/paxos"
 	"consensus/simnet"
@@ -35,6 +36,18 @@ func (t *NetworkTransport) SendAccept(target *Acceptor, slot int, id paxos.Propo
 	resp := make(chan bool, 1)
 	ok := t.Network.Dispatch(t.SenderID, target.ID, func() {
 		resp <- target.Accept(slot, id, value)
+	})
+	if !ok {
+		return false
+	}
+	return <-resp
+}
+
+// SendHeartbeat forwards a leader heartbeat through the simulated network.
+func (t *NetworkTransport) SendHeartbeat(target *Acceptor, id paxos.ProposalID, leaseDuration time.Duration) bool {
+	resp := make(chan bool, 1)
+	ok := t.Network.Dispatch(t.SenderID, target.ID, func() {
+		resp <- target.Heartbeat(id, leaseDuration)
 	})
 	if !ok {
 		return false

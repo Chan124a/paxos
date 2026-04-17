@@ -20,12 +20,14 @@ type FaultInjectingTransport struct {
 	dropQueryAccepted     map[string]bool
 	dropLearn             bool
 	dropGetEntry          bool
+	dropHeartbeat         map[string]bool
 
 	prepareDelay       time.Duration
 	acceptDelay        time.Duration
 	queryAcceptedDelay time.Duration
 	learnDelay         time.Duration
 	getEntryDelay      time.Duration
+	heartbeatDelay     time.Duration
 }
 
 // NewFaultInjectingTransport creates a transport with no active faults.
@@ -35,6 +37,7 @@ func NewFaultInjectingTransport() *FaultInjectingTransport {
 		dropPrepare:           make(map[string]bool),
 		dropAccept:            make(map[string]bool),
 		dropQueryAccepted:     make(map[string]bool),
+		dropHeartbeat:         make(map[string]bool),
 	}
 }
 
@@ -85,6 +88,20 @@ func (t *FaultInjectingTransport) DropAcceptedQueryTo(id string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.dropQueryAccepted[id] = true
+}
+
+// DropHeartbeatTo causes future heartbeats to the target acceptor to be dropped.
+func (t *FaultInjectingTransport) DropHeartbeatTo(id string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.dropHeartbeat[id] = true
+}
+
+// RestoreHeartbeatTo stops dropping heartbeats to the target acceptor.
+func (t *FaultInjectingTransport) RestoreHeartbeatTo(id string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.dropHeartbeat, id)
 }
 
 // RestoreAcceptedQueryTo stops dropping accepted-state queries to the target acceptor.
@@ -143,6 +160,13 @@ func (t *FaultInjectingTransport) SetGetEntryDelay(delay time.Duration) {
 	t.getEntryDelay = delay
 }
 
+// SetHeartbeatDelay sets the artificial delay applied to leader heartbeats.
+func (t *FaultInjectingTransport) SetHeartbeatDelay(delay time.Duration) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.heartbeatDelay = delay
+}
+
 // Reset removes all configured faults and delays.
 func (t *FaultInjectingTransport) Reset() {
 	t.mu.Lock()
@@ -151,6 +175,7 @@ func (t *FaultInjectingTransport) Reset() {
 	t.dropPrepare = make(map[string]bool)
 	t.dropAccept = make(map[string]bool)
 	t.dropQueryAccepted = make(map[string]bool)
+	t.dropHeartbeat = make(map[string]bool)
 	t.dropLearn = false
 	t.dropGetEntry = false
 	t.prepareDelay = 0
@@ -158,6 +183,7 @@ func (t *FaultInjectingTransport) Reset() {
 	t.queryAcceptedDelay = 0
 	t.learnDelay = 0
 	t.getEntryDelay = 0
+	t.heartbeatDelay = 0
 }
 
 // SendPrepare forwards a leader prepare request unless the configured faults intercept it.
@@ -192,6 +218,23 @@ func (t *FaultInjectingTransport) SendAccept(target *Acceptor, slot int, id paxo
 		time.Sleep(delay)
 	}
 	return t.base.SendAccept(target, slot, id, value)
+}
+
+// SendHeartbeat forwards a leader heartbeat unless the configured faults intercept it.
+func (t *FaultInjectingTransport) SendHeartbeat(target *Acceptor, id paxos.ProposalID, leaseDuration time.Duration) bool {
+	t.mu.RLock()
+	disconnected := t.disconnectedAcceptors[target.ID]
+	dropped := t.dropHeartbeat[target.ID]
+	delay := t.heartbeatDelay
+	t.mu.RUnlock()
+
+	if disconnected || dropped {
+		return false
+	}
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+	return t.base.SendHeartbeat(target, id, leaseDuration)
 }
 
 // QueryAccepted returns the target acceptor's accepted slot state unless faults intercept it.

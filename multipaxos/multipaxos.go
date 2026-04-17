@@ -67,6 +67,7 @@ func (s *SliceStateMachine) Restore(applied []AppliedCommand) {
 type slotState struct {
 	promised   paxos.ProposalID
 	hasPromise bool
+	leaseUntil time.Time
 
 	acceptedProposal paxos.ProposalID
 	acceptedValue    any
@@ -88,6 +89,12 @@ type acceptRequest struct {
 type acceptedRequest struct {
 	slot int
 	resp chan acceptedResponse
+}
+
+type heartbeatRequest struct {
+	id            paxos.ProposalID
+	leaseDuration time.Duration
+	resp          chan bool
 }
 
 type acceptedResponse struct {
@@ -113,6 +120,7 @@ type persistedAcceptorState struct {
 type persistedSlotState struct {
 	Promised         paxos.ProposalID `json:"promised"`
 	HasPromise       bool             `json:"has_promise"`
+	LeaseUntil       time.Time        `json:"lease_until"`
 	AcceptedProposal paxos.ProposalID `json:"accepted_proposal"`
 	AcceptedValue    any              `json:"accepted_value"`
 	HasAccepted      bool             `json:"has_accepted"`
@@ -225,6 +233,14 @@ func (a *Acceptor) Accepted(slot int) (paxos.ProposalID, any, bool) {
 	return result.proposal, result.value, result.ok
 }
 
+// Heartbeat renews the leader lease for the active proposal.
+func (a *Acceptor) Heartbeat(id paxos.ProposalID, leaseDuration time.Duration) bool {
+	a.ensureLoop()
+	resp := make(chan bool, 1)
+	a.inbox <- heartbeatRequest{id: id, leaseDuration: leaseDuration, resp: resp}
+	return <-resp
+}
+
 func (a *Acceptor) ensureLoop() {
 	a.startOnce.Do(func() {
 		a.inbox = make(chan any)
@@ -244,6 +260,12 @@ func (a *Acceptor) loop() {
 			req.resp <- ok
 		case acceptRequest:
 			ok, changed := state.handleAccept(req.slot, req.id, req.value)
+			if changed {
+				a.saveState(state)
+			}
+			req.resp <- ok
+		case heartbeatRequest:
+			ok, changed := state.handleHeartbeat(req.id, req.leaseDuration)
 			if changed {
 				a.saveState(state)
 			}
@@ -271,6 +293,7 @@ func (a *Acceptor) loadState() acceptorState {
 		slots[slot] = &slotState{
 			promised:         persistedSlot.Promised,
 			hasPromise:       persistedSlot.HasPromise,
+			leaseUntil:       persistedSlot.LeaseUntil,
 			acceptedProposal: persistedSlot.AcceptedProposal,
 			acceptedValue:    persistedSlot.AcceptedValue,
 			hasAccepted:      persistedSlot.HasAccepted,
@@ -288,6 +311,7 @@ func (a *Acceptor) saveState(state acceptorState) {
 		slots[slot] = persistedSlotState{
 			Promised:         slotState.promised,
 			HasPromise:       slotState.hasPromise,
+			LeaseUntil:       slotState.leaseUntil,
 			AcceptedProposal: slotState.acceptedProposal,
 			AcceptedValue:    slotState.acceptedValue,
 			HasAccepted:      slotState.hasAccepted,
@@ -300,11 +324,15 @@ func (a *Acceptor) saveState(state acceptorState) {
 
 func (s *acceptorState) handlePrepare(id paxos.ProposalID) (bool, bool) {
 	meta := s.slot(0)
+	if meta.hasPromise && meta.leaseUntil.After(time.Now()) && !meta.promised.Equal(id) {
+		return false, false
+	}
 	if meta.hasPromise && meta.promised.Greater(id) {
 		return false, false
 	}
 	meta.promised = id
 	meta.hasPromise = true
+	meta.leaseUntil = time.Now()
 	return true, true
 }
 
@@ -335,6 +363,15 @@ func (s *acceptorState) handleAccepted(slot int) (paxos.ProposalID, any, bool) {
 		return paxos.ProposalID{}, nil, false
 	}
 	return state.acceptedProposal, state.acceptedValue, true
+}
+
+func (s *acceptorState) handleHeartbeat(id paxos.ProposalID, leaseDuration time.Duration) (bool, bool) {
+	meta := s.slot(0)
+	if !meta.hasPromise || !meta.promised.Equal(id) {
+		return false, false
+	}
+	meta.leaseUntil = time.Now().Add(leaseDuration)
+	return true, true
 }
 
 type learnRequest struct {
@@ -416,6 +453,7 @@ func (s *fileClusterStateStore) Save(state persistedClusterState) error {
 type Transport interface {
 	SendPrepare(target *Acceptor, id paxos.ProposalID) bool
 	SendAccept(target *Acceptor, slot int, id paxos.ProposalID, value any) bool
+	SendHeartbeat(target *Acceptor, id paxos.ProposalID, leaseDuration time.Duration) bool
 	QueryAccepted(target *Acceptor, slot int) (paxos.ProposalID, any, bool)
 	Learn(target *Cluster, slot int, proposal paxos.ProposalID, command any)
 	GetEntry(target *Cluster, slot int) (Entry, bool)
@@ -432,6 +470,11 @@ func (InProcessTransport) SendPrepare(target *Acceptor, id paxos.ProposalID) boo
 // SendAccept forwards a slot accept request to the target acceptor.
 func (InProcessTransport) SendAccept(target *Acceptor, slot int, id paxos.ProposalID, value any) bool {
 	return target.Accept(slot, id, value)
+}
+
+// SendHeartbeat forwards a leader heartbeat request to the target acceptor.
+func (InProcessTransport) SendHeartbeat(target *Acceptor, id paxos.ProposalID, leaseDuration time.Duration) bool {
+	return target.Heartbeat(id, leaseDuration)
 }
 
 // QueryAccepted asks the target acceptor for its currently accepted slot value.
@@ -455,6 +498,12 @@ type RetryConfig struct {
 	MaxRetries        int
 	InitialBackoff    time.Duration
 	BackoffMultiplier float64
+}
+
+// LeaseConfig controls leader lease renewal and heartbeat scheduling.
+type LeaseConfig struct {
+	LeaseDuration     time.Duration
+	HeartbeatInterval time.Duration
 }
 
 // Cluster is a small in-memory harness for coordinating Multi-Paxos acceptors.
@@ -608,11 +657,15 @@ func (s *clusterState) snapshot() []Entry {
 // After a successful prepare, the leader keeps an active proposal that can be
 // reused for later slots, which is the core optimization of Multi-Paxos.
 type Leader struct {
+	mu             sync.Mutex
 	NodeID         string
 	NextNumber     int
 	ActiveProposal paxos.ProposalID
 	Prepared       bool
 	Retry          RetryConfig
+	Lease          LeaseConfig
+	leaseExpiresAt time.Time
+	heartbeatStop  chan struct{}
 }
 
 // NewLeader creates a leader with proposal numbering starting at 1.
@@ -625,6 +678,10 @@ func NewLeader(nodeID string) *Leader {
 			MaxRetries:        2,
 			InitialBackoff:    10 * time.Millisecond,
 			BackoffMultiplier: 2,
+		},
+		Lease: LeaseConfig{
+			LeaseDuration:     150 * time.Millisecond,
+			HeartbeatInterval: 50 * time.Millisecond,
 		},
 	}
 }
@@ -660,6 +717,76 @@ func (l *Leader) PrepareWithTransport(cluster *Cluster, transport Transport) boo
 		}
 	}
 	return false
+}
+
+// HeartbeatWithTransport renews the leader lease across a quorum of acceptors.
+func (l *Leader) HeartbeatWithTransport(cluster *Cluster, transport Transport) bool {
+	id, leaseDuration, prepared := l.leaseState()
+	if !prepared {
+		return false
+	}
+
+	respCh := make(chan bool, len(cluster.Acceptors))
+	for _, acceptor := range cluster.Acceptors {
+		go func(acceptor *Acceptor) {
+			respCh <- transport.SendHeartbeat(acceptor, id, leaseDuration)
+		}(acceptor)
+	}
+
+	ok := countBoolResponses(respCh, len(cluster.Acceptors), cluster.quorum(), l.Retry.Timeout)
+	if ok < cluster.quorum() {
+		l.clearLease()
+		return false
+	}
+	l.extendLease(leaseDuration)
+	return true
+}
+
+// StartHeartbeats starts a background heartbeat loop for the active leader lease.
+func (l *Leader) StartHeartbeats(cluster *Cluster, transport Transport) {
+	l.mu.Lock()
+	if l.heartbeatStop != nil {
+		l.mu.Unlock()
+		return
+	}
+	stop := make(chan struct{})
+	l.heartbeatStop = stop
+	interval := l.Lease.HeartbeatInterval
+	if interval <= 0 {
+		interval = 50 * time.Millisecond
+	}
+	l.mu.Unlock()
+
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				l.HeartbeatWithTransport(cluster, transport)
+			case <-stop:
+				return
+			}
+		}
+	}()
+}
+
+// StopHeartbeats stops the background heartbeat loop.
+func (l *Leader) StopHeartbeats() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.heartbeatStop == nil {
+		return
+	}
+	close(l.heartbeatStop)
+	l.heartbeatStop = nil
+}
+
+// IsLeaseActive reports whether the local leader lease is still considered valid.
+func (l *Leader) IsLeaseActive() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.Prepared && time.Now().Before(l.leaseExpiresAt)
 }
 
 // Propose proposes a command for a single log slot.
@@ -704,13 +831,16 @@ func (l *Leader) prepareOnce(cluster *Cluster, transport Transport) bool {
 	if ok < cluster.quorum() {
 		return false
 	}
-	l.ActiveProposal = id
-	l.Prepared = true
+	l.setActiveProposal(id)
+	l.extendLease(l.Lease.LeaseDuration)
 	return true
 }
 
 func (l *Leader) proposeOnce(cluster *Cluster, transport Transport, slot int, command any) (Entry, bool) {
-	if !l.Prepared {
+	if !l.IsLeaseActive() {
+		l.clearLease()
+	}
+	if !l.isPrepared() {
 		if !l.prepareOnce(cluster, transport) {
 			return Entry{}, false
 		}
@@ -742,9 +872,10 @@ func (l *Leader) proposeOnce(cluster *Cluster, transport Transport, slot int, co
 	}
 
 	respCh := make(chan bool, len(cluster.Acceptors))
+	activeProposal := l.currentProposal()
 	for _, acceptor := range cluster.Acceptors {
 		go func(acceptor *Acceptor) {
-			respCh <- transport.SendAccept(acceptor, slot, l.ActiveProposal, value)
+			respCh <- transport.SendAccept(acceptor, slot, activeProposal, value)
 		}(acceptor)
 	}
 
@@ -755,7 +886,7 @@ func (l *Leader) proposeOnce(cluster *Cluster, transport Transport, slot int, co
 
 	done := make(chan struct{}, 1)
 	go func() {
-		transport.Learn(cluster, slot, l.ActiveProposal, value)
+		transport.Learn(cluster, slot, activeProposal, value)
 		done <- struct{}{}
 	}()
 	if !waitForDone(done, l.Retry.Timeout) {
@@ -772,6 +903,44 @@ func (l *Leader) proposeOnce(cluster *Cluster, transport Transport, slot int, co
 		return Entry{}, false
 	}
 	return entryResults[0].entry, entryResults[0].ok
+}
+
+func (l *Leader) setActiveProposal(id paxos.ProposalID) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ActiveProposal = id
+	l.Prepared = true
+}
+
+func (l *Leader) currentProposal() paxos.ProposalID {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.ActiveProposal
+}
+
+func (l *Leader) extendLease(duration time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.leaseExpiresAt = time.Now().Add(duration)
+	l.Prepared = true
+}
+
+func (l *Leader) clearLease() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.Prepared = false
+}
+
+func (l *Leader) isPrepared() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.Prepared
+}
+
+func (l *Leader) leaseState() (paxos.ProposalID, time.Duration, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.ActiveProposal, l.Lease.LeaseDuration, l.Prepared
 }
 
 func (l *Leader) backoffForAttempt(attempt int) time.Duration {
