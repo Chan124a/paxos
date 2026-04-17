@@ -144,6 +144,7 @@ English version: [README.en.md](/Users/cpd/my_code/AI_code/PaxosAndMultiPaxos/RE
 - chosen log 记录与恢复
 - replica 按 slot 顺序 apply 到状态机
 - late join replica 的历史日志恢复
+- `FillGap` / no-op 空洞修复
 
 ## Transport 层
 
@@ -339,6 +340,13 @@ replica := multipaxos.NewReplica("r1", stateMachine)
 cluster.AddReplica(replica)
 ```
 
+如需显式修复缺失 slot：
+
+```go
+entry, ok := leader.FillGap(cluster, 3)
+fmt.Println(entry, ok)
+```
+
 ## 测试覆盖的主要场景
 
 当前测试除了正常路径，还覆盖了这些场景：
@@ -351,6 +359,7 @@ cluster.AddReplica(replica)
 - cluster chosen log 恢复
 - replica commit/apply 状态恢复
 - late join replica 日志追赶
+- `FillGap` 使用 no-op 修复缺失 slot
 - 网络分区与恢复
 - leader heartbeat 保持 lease
 - lease 过期后重新 prepare

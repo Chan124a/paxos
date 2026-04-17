@@ -1,76 +1,116 @@
 # Paxos
 
-这是一个最小可运行的单值 Paxos（Single-Decree Paxos）示例实现。
+这是一个教学型的单值 Paxos（Single-Decree Paxos）实现。
 
-它演示的是一次共识如何在一个值上达成一致，而不是完整的生产级分布式系统。代码采用内存内对象调用，没有网络通信、超时重试、持久化日志或故障恢复。
+它不只是最小流程演示。当前版本已经包含：
+
+- `goroutine + channel` 的 actor 风格 `Acceptor` 和 `Learner`
+- 显式 `Transport` 抽象
+- 进程内 transport、故障注入 transport、模拟网络 transport
+- `Proposer` 的超时、重试和 backoff
+- `Acceptor` 持久化恢复
+- 网络分区、延迟、乱序和安全性测试
+
+它仍然不是生产级实现，但已经适合作为 Paxos 教学、实验和后续扩展的基础。
 
 ## 文件
 
-- `paxos.go`：单值 Paxos 的核心实现
-- `paxos_test.go`：基础测试
+- `paxos.go`：核心协议实现
+- `faulty_transport.go`：故障注入 transport
+- `network_transport.go`：基于 `simnet.Network` 的模拟网络 transport
+- `paxos_test.go`：正常路径、恢复和故障测试
 
 ## 核心角色
 
-- `Proposer`：发起提案，执行 `Prepare` 和 `Accept`
-- `Acceptor`：维护 promised proposal 和 accepted value
-- `Learner`：在多数派接受后学习到最终 chosen value
+- `Proposer`
+  - 发起 `Prepare` / `Accept`
+  - 统计 quorum
+  - 在失败时按配置重试
+- `Acceptor`
+  - 维护 `promised` 和 `accepted`
+  - 串行处理消息
+  - 可选持久化到本地文件
+- `Learner`
+  - 接收最终 chosen value
+  - 对外提供快照读取
 
 ## 核心流程
 
-### 1. Prepare 阶段
+### 1. Prepare
 
-`Proposer` 生成新的 `ProposalID`，并向所有 `Acceptor` 发起 `Prepare`。
+`Proposer` 生成新的 `ProposalID`，并向 acceptor 广播 `Prepare`。
 
-如果某个 `Acceptor` 还没有承诺过更大的 proposal，则会：
+如果 acceptor 没有承诺过更高 proposal，它会：
 
 - 返回 promise
-- 拒绝更小 proposal
-- 附带自己已经接受过的值（如果有）
+- 附带自己之前接受过的 proposal/value
 
-### 2. 选择提案值
+否则会拒绝这次请求。
 
-如果 `Proposer` 收到多数派 promise：
+### 2. Value Selection
 
-- 若 promise 中没有已接受值，则使用自己原始提议的值
-- 若存在已接受值，则必须选择 proposal 最大的那个已接受值
+如果 proposer 收到多数派 promise：
 
-### 3. Accept 阶段
+- 若没有历史 accepted value，就继续使用自己的值
+- 若存在历史 accepted value，就必须选择 proposal 最大的那个值
 
-`Proposer` 使用确定后的值向所有 `Acceptor` 发起 `Accept`。
+这一步是 Paxos 安全性的关键。
 
-如果多数派接受，则该值被认为已经 chosen，并由 `Learner` 学习到。
+### 3. Accept
+
+`Proposer` 带着最终选出的值发起 `Accept`。
+
+若多数派 acceptor 接受：
+
+- 该值可以被视为 chosen
+- `Learner` 学到最终值
 
 ## 关键类型
 
 ### `ProposalID`
 
-用于定义全局有序的提案编号：
+用于全局有序地比较 proposal：
 
 - `Number`
 - `NodeID`
 
-通过这两个字段保证 proposal 可比较。
+### `RetryConfig`
 
-### `Acceptor`
+控制 proposer 的失败处理策略：
 
-保存两类状态：
+- `Timeout`
+- `MaxRetries`
+- `InitialBackoff`
+- `BackoffMultiplier`
 
-- `promised`：承诺不再接受更小 proposal
-- `accepted`：当前已经接受的 proposal/value
+### `Transport`
 
-### `Proposer`
+`Proposer` 不直接依赖节点直连调用，而是通过 transport 发送：
 
-核心入口：
+- `SendPrepare(...)`
+- `SendAccept(...)`
+- `SendLearn(...)`
+
+当前实现提供：
+
+- `InProcessTransport`
+- `FaultInjectingTransport`
+- `NetworkTransport`
+
+## 持久化范围
+
+`Paxos` 当前支持持久化 `Acceptor` 状态：
+
+- `promised`
+- `accepted`
+
+可用构造方式：
 
 ```go
-id, value, ok := proposer.Run(acceptors, learner, "set x=1")
+acceptor := paxos.NewPersistentAcceptor("a1", "/tmp/a1.json")
 ```
 
-返回值含义：
-
-- `id`：本次使用的 proposal id
-- `value`：最终被提交的值
-- `ok`：是否成功获得多数派
+重启后，acceptor 会恢复之前的 promise 和 accepted value。
 
 ## 使用示例
 
@@ -85,17 +125,25 @@ import (
 
 func main() {
 	acceptors := []*paxos.Acceptor{
-		{ID: "a1"},
-		{ID: "a2"},
-		{ID: "a3"},
+		paxos.NewAcceptor("a1"),
+		paxos.NewAcceptor("a2"),
+		paxos.NewAcceptor("a3"),
 	}
 
-	learner := &paxos.Learner{}
+	learner := paxos.NewLearner()
 	proposer := paxos.NewProposer("p1")
 
 	id, value, ok := proposer.Run(acceptors, learner, "set x=1")
 	fmt.Println(id, value, ok)
 }
+```
+
+如果需要显式 transport：
+
+```go
+transport := paxos.NewFaultInjectingTransport()
+id, value, ok := proposer.RunWithTransport(acceptors, learner, "set x=1", transport)
+fmt.Println(id, value, ok)
 ```
 
 运行 demo：
@@ -135,32 +183,35 @@ accept quorum: 3/2 accepted=true
   final value: set x=1
 ```
 
-## 测试
+## 测试覆盖
 
 在项目根目录执行：
 
 ```bash
-GOCACHE=$(pwd)/.gocache go test ./...
+GOCACHE=$(pwd)/.gocache go test ./paxos
 ```
 
-第一个测试验证“正常路径下，提议值被多数派接受并成为 chosen value”
+当前测试覆盖的主要场景：
 
-第二个测试验证“后续更高 proposal 必须继承之前已被接受的值，不能破坏 Paxos 安全性”
+- 正常路径下 chosen value 达成
+- 更高 proposal 继承之前已 accepted 的值
+- 通过 transport 接口发起协议流程
+- 故障注入导致 quorum 失败
+- 持久化 acceptor 重启恢复
+- proposer 超时、重试、backoff
+- 模拟网络下的分区恢复
+- 模拟网络下的延迟和乱序
 
-## 当前实现边界
+## 当前边界
 
-这个实现刻意保持最小化，适合学习算法主流程，但不包含以下能力：
+这个包仍然只实现了单值 Paxos，未覆盖：
 
-- 网络消息收发
-- 节点宕机恢复
-- 状态持久化
-- 提案冲突后的自动重试
-- 延迟、乱序、丢包模拟
-- 成员变更
+- 多 slot 日志复制
+- replica / state machine apply
+- 动态成员变更
+- 跨进程 RPC 通信
+- 长时间随机故障压力测试
 
-如果要继续扩展，通常下一步会加入：
+如果需要日志复制、leader 复用 phase 1、heartbeat、lease 和空洞修复，请看：
 
-- RPC 或 channel 模拟消息传递
-- stable storage
-- proposer 重试和 backoff
-- 更完整的 learner/replica 状态机
+- [multipaxos/README.md](/Users/cpd/my_code/AI_code/PaxosAndMultiPaxos/multipaxos/README.md:1)
