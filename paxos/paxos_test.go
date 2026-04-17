@@ -1,6 +1,7 @@
 package paxos
 
 import (
+	"path/filepath"
 	"sync"
 	"testing"
 )
@@ -145,5 +146,26 @@ func TestPaxosFaultTransportDroppedPrepareBreaksQuorum(t *testing.T) {
 	t.Logf("proposal=%s value=%v ok=%t after dropping prepare to a2,a3", id, value, ok)
 	if ok {
 		t.Fatalf("proposal %s should fail without prepare quorum", id)
+	}
+}
+
+func TestPersistentAcceptorRestoresAcceptedState(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "a1.json")
+
+	acceptor := NewPersistentAcceptor("a1", statePath)
+	first := NewProposer("p1")
+	learner := &Learner{}
+	acceptors := []*Acceptor{acceptor, NewAcceptor("a2"), NewAcceptor("a3")}
+	if _, _, ok := first.Run(acceptors, learner, "v1"); !ok {
+		t.Fatal("first proposal should succeed")
+	}
+
+	restarted := NewPersistentAcceptor("a1", statePath)
+	promise := restarted.Prepare(ProposalID{Number: 10, NodeID: "p2"})
+	if !promise.OK {
+		t.Fatal("restarted acceptor should respond to higher-numbered prepare")
+	}
+	if !promise.HasAccepted || promise.AcceptedValue != "v1" {
+		t.Fatalf("expected persisted accepted value v1, got %+v", promise)
 	}
 }

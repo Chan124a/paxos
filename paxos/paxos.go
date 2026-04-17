@@ -1,7 +1,10 @@
 package paxos
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 )
 
@@ -52,6 +55,13 @@ type acceptorState struct {
 	hasAccepted bool
 }
 
+type persistedAcceptorState struct {
+	Promised    ProposalID    `json:"promised"`
+	HasPromise  bool          `json:"has_promise"`
+	Accepted    acceptedValue `json:"accepted"`
+	HasAccepted bool          `json:"has_accepted"`
+}
+
 type prepareRequest struct {
 	id   ProposalID
 	resp chan Promise
@@ -63,6 +73,53 @@ type acceptRequest struct {
 	resp  chan bool
 }
 
+type acceptorStateStore interface {
+	Load() (acceptorState, bool, error)
+	Save(acceptorState) error
+}
+
+type fileAcceptorStateStore struct {
+	path string
+}
+
+func (s *fileAcceptorStateStore) Load() (acceptorState, bool, error) {
+	data, err := os.ReadFile(s.path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return acceptorState{}, false, nil
+		}
+		return acceptorState{}, false, err
+	}
+
+	var persisted persistedAcceptorState
+	if err := json.Unmarshal(data, &persisted); err != nil {
+		return acceptorState{}, false, err
+	}
+	return acceptorState{
+		promised:    persisted.Promised,
+		hasPromise:  persisted.HasPromise,
+		accepted:    persisted.Accepted,
+		hasAccepted: persisted.HasAccepted,
+	}, true, nil
+}
+
+func (s *fileAcceptorStateStore) Save(state acceptorState) error {
+	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
+		return err
+	}
+	persisted := persistedAcceptorState{
+		Promised:    state.promised,
+		HasPromise:  state.hasPromise,
+		Accepted:    state.accepted,
+		HasAccepted: state.hasAccepted,
+	}
+	data, err := json.MarshalIndent(persisted, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(s.path, data, 0o644)
+}
+
 // Acceptor stores the acceptor state for a single Paxos instance.
 //
 // It tracks the highest proposal it has promised not to go below and, if any,
@@ -72,6 +129,7 @@ type Acceptor struct {
 
 	startOnce sync.Once
 	inbox     chan any
+	store     acceptorStateStore
 }
 
 // Promise is the response returned by an acceptor during phase 1.
@@ -110,6 +168,21 @@ func (a *Acceptor) Accept(id ProposalID, value any) bool {
 	return <-resp
 }
 
+// NewAcceptor creates an in-memory acceptor with no persistent storage.
+func NewAcceptor(id string) *Acceptor {
+	return &Acceptor{ID: id}
+}
+
+// NewPersistentAcceptor creates an acceptor backed by a file on disk.
+//
+// The acceptor reloads its last promised and accepted state when started again.
+func NewPersistentAcceptor(id string, path string) *Acceptor {
+	return &Acceptor{
+		ID:    id,
+		store: &fileAcceptorStateStore{path: path},
+	}
+}
+
 func (a *Acceptor) ensureLoop() {
 	a.startOnce.Do(func() {
 		a.inbox = make(chan any)
@@ -118,20 +191,51 @@ func (a *Acceptor) ensureLoop() {
 }
 
 func (a *Acceptor) loop() {
-	state := acceptorState{}
+	state := a.loadState()
 	for msg := range a.inbox {
 		switch req := msg.(type) {
 		case prepareRequest:
-			req.resp <- state.handlePrepare(req.id)
+			resp, changed := state.handlePrepare(req.id)
+			if changed {
+				a.saveState(state)
+			}
+			req.resp <- resp
 		case acceptRequest:
-			req.resp <- state.handleAccept(req.id, req.value)
+			ok, changed := state.handleAccept(req.id, req.value)
+			if changed {
+				a.saveState(state)
+			}
+			req.resp <- ok
 		}
 	}
 }
 
-func (s *acceptorState) handlePrepare(id ProposalID) Promise {
+func (a *Acceptor) loadState() acceptorState {
+	if a.store == nil {
+		return acceptorState{}
+	}
+	state, ok, err := a.store.Load()
+	if err != nil {
+		panic(fmt.Sprintf("paxos acceptor %s failed to load persisted state: %v", a.ID, err))
+	}
+	if !ok {
+		return acceptorState{}
+	}
+	return state
+}
+
+func (a *Acceptor) saveState(state acceptorState) {
+	if a.store == nil {
+		return
+	}
+	if err := a.store.Save(state); err != nil {
+		panic(fmt.Sprintf("paxos acceptor %s failed to persist state: %v", a.ID, err))
+	}
+}
+
+func (s *acceptorState) handlePrepare(id ProposalID) (Promise, bool) {
 	if s.hasPromise && s.promised.Greater(id) {
-		return Promise{OK: false, Promised: s.promised}
+		return Promise{OK: false, Promised: s.promised}, false
 	}
 
 	s.promised = id
@@ -143,19 +247,19 @@ func (s *acceptorState) handlePrepare(id ProposalID) Promise {
 		resp.AcceptedValue = s.accepted.Value
 		resp.HasAccepted = true
 	}
-	return resp
+	return resp, true
 }
 
-func (s *acceptorState) handleAccept(id ProposalID, value any) bool {
+func (s *acceptorState) handleAccept(id ProposalID, value any) (bool, bool) {
 	if s.hasPromise && s.promised.Greater(id) {
-		return false
+		return false, false
 	}
 
 	s.promised = id
 	s.hasPromise = true
 	s.accepted = acceptedValue{Proposal: id, Value: value}
 	s.hasAccepted = true
-	return true
+	return true, true
 }
 
 type learnerState struct {

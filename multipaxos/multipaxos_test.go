@@ -1,6 +1,7 @@
 package multipaxos
 
 import (
+	"path/filepath"
 	"sync"
 	"testing"
 
@@ -163,4 +164,25 @@ func TestMultiPaxosFaultTransportDisconnectedAcceptorsBreakQuorum(t *testing.T) 
 	if ok {
 		t.Fatal("proposal should fail without a majority of reachable acceptors")
 	}
+}
+
+func TestPersistentAcceptorRestoresSlotState(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "a1.json")
+
+	acceptor := NewPersistentAcceptor("a1", statePath)
+	cluster := &Cluster{Acceptors: []*Acceptor{acceptor, NewAcceptor("a2"), NewAcceptor("a3")}}
+	leader := NewLeader("leader-1")
+	if _, ok := leader.Propose(cluster, 1, "cmd-1"); !ok {
+		t.Fatal("first proposal should succeed")
+	}
+
+	restarted := NewPersistentAcceptor("a1", statePath)
+	proposal, value, ok := restarted.Accepted(1)
+	if !ok {
+		t.Fatal("restarted acceptor should restore accepted slot state")
+	}
+	if value != "cmd-1" {
+		t.Fatalf("expected persisted slot value cmd-1, got %v", value)
+	}
+	t.Logf("restored slot 1 state: proposal=%s value=%v", proposal, value)
 }

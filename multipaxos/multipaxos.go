@@ -1,7 +1,10 @@
 package multipaxos
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 
 	"consensus/paxos"
@@ -54,6 +57,54 @@ type acceptorState struct {
 	slots map[int]*slotState
 }
 
+type persistedAcceptorState struct {
+	Slots map[int]persistedSlotState `json:"slots"`
+}
+
+type persistedSlotState struct {
+	Promised         paxos.ProposalID `json:"promised"`
+	HasPromise       bool             `json:"has_promise"`
+	AcceptedProposal paxos.ProposalID `json:"accepted_proposal"`
+	AcceptedValue    any              `json:"accepted_value"`
+	HasAccepted      bool             `json:"has_accepted"`
+}
+
+type acceptorStateStore interface {
+	Load() (persistedAcceptorState, bool, error)
+	Save(persistedAcceptorState) error
+}
+
+type fileAcceptorStateStore struct {
+	path string
+}
+
+func (s *fileAcceptorStateStore) Load() (persistedAcceptorState, bool, error) {
+	data, err := os.ReadFile(s.path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return persistedAcceptorState{}, false, nil
+		}
+		return persistedAcceptorState{}, false, err
+	}
+
+	var state persistedAcceptorState
+	if err := json.Unmarshal(data, &state); err != nil {
+		return persistedAcceptorState{}, false, err
+	}
+	return state, true, nil
+}
+
+func (s *fileAcceptorStateStore) Save(state persistedAcceptorState) error {
+	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(s.path, data, 0o644)
+}
+
 // Acceptor stores the acceptor state required by Multi-Paxos.
 //
 // State is tracked per slot so different log positions can be chosen
@@ -64,11 +115,23 @@ type Acceptor struct {
 
 	startOnce sync.Once
 	inbox     chan any
+	store     acceptorStateStore
 }
 
 // NewAcceptor creates an acceptor with empty per-slot state.
 func NewAcceptor(id string) *Acceptor {
 	return &Acceptor{ID: id}
+}
+
+// NewPersistentAcceptor creates an acceptor backed by a file on disk.
+//
+// The acceptor reloads leader promise state and all per-slot accepted values
+// when started again.
+func NewPersistentAcceptor(id string, path string) *Acceptor {
+	return &Acceptor{
+		ID:    id,
+		store: &fileAcceptorStateStore{path: path},
+	}
 }
 
 // slot returns the state bucket for the given slot, creating it on first use.
@@ -121,13 +184,21 @@ func (a *Acceptor) ensureLoop() {
 }
 
 func (a *Acceptor) loop() {
-	state := acceptorState{slots: make(map[int]*slotState)}
+	state := a.loadState()
 	for msg := range a.inbox {
 		switch req := msg.(type) {
 		case prepareRequest:
-			req.resp <- state.handlePrepare(req.id)
+			ok, changed := state.handlePrepare(req.id)
+			if changed {
+				a.saveState(state)
+			}
+			req.resp <- ok
 		case acceptRequest:
-			req.resp <- state.handleAccept(req.slot, req.id, req.value)
+			ok, changed := state.handleAccept(req.slot, req.id, req.value)
+			if changed {
+				a.saveState(state)
+			}
+			req.resp <- ok
 		case acceptedRequest:
 			proposal, value, ok := state.handleAccepted(req.slot)
 			req.resp <- acceptedResponse{proposal: proposal, value: value, ok: ok}
@@ -135,27 +206,70 @@ func (a *Acceptor) loop() {
 	}
 }
 
-func (s *acceptorState) handlePrepare(id paxos.ProposalID) bool {
+func (a *Acceptor) loadState() acceptorState {
+	if a.store == nil {
+		return acceptorState{slots: make(map[int]*slotState)}
+	}
+	persisted, ok, err := a.store.Load()
+	if err != nil {
+		panic(fmt.Sprintf("multipaxos acceptor %s failed to load persisted state: %v", a.ID, err))
+	}
+	if !ok || persisted.Slots == nil {
+		return acceptorState{slots: make(map[int]*slotState)}
+	}
+	slots := make(map[int]*slotState, len(persisted.Slots))
+	for slot, persistedSlot := range persisted.Slots {
+		slots[slot] = &slotState{
+			promised:         persistedSlot.Promised,
+			hasPromise:       persistedSlot.HasPromise,
+			acceptedProposal: persistedSlot.AcceptedProposal,
+			acceptedValue:    persistedSlot.AcceptedValue,
+			hasAccepted:      persistedSlot.HasAccepted,
+		}
+	}
+	return acceptorState{slots: slots}
+}
+
+func (a *Acceptor) saveState(state acceptorState) {
+	if a.store == nil {
+		return
+	}
+	slots := make(map[int]persistedSlotState, len(state.slots))
+	for slot, slotState := range state.slots {
+		slots[slot] = persistedSlotState{
+			Promised:         slotState.promised,
+			HasPromise:       slotState.hasPromise,
+			AcceptedProposal: slotState.acceptedProposal,
+			AcceptedValue:    slotState.acceptedValue,
+			HasAccepted:      slotState.hasAccepted,
+		}
+	}
+	if err := a.store.Save(persistedAcceptorState{Slots: slots}); err != nil {
+		panic(fmt.Sprintf("multipaxos acceptor %s failed to persist state: %v", a.ID, err))
+	}
+}
+
+func (s *acceptorState) handlePrepare(id paxos.ProposalID) (bool, bool) {
 	meta := s.slot(0)
 	if meta.hasPromise && meta.promised.Greater(id) {
-		return false
+		return false, false
 	}
 	meta.promised = id
 	meta.hasPromise = true
-	return true
+	return true, true
 }
 
-func (s *acceptorState) handleAccept(slot int, id paxos.ProposalID, value any) bool {
+func (s *acceptorState) handleAccept(slot int, id paxos.ProposalID, value any) (bool, bool) {
 	meta := s.slot(0)
 	if meta.hasPromise && meta.promised.Greater(id) {
-		return false
+		return false, false
 	}
 	meta.promised = id
 	meta.hasPromise = true
 
 	state := s.slot(slot)
 	if state.hasPromise && state.promised.Greater(id) {
-		return false
+		return false, false
 	}
 
 	state.promised = id
@@ -163,7 +277,7 @@ func (s *acceptorState) handleAccept(slot int, id paxos.ProposalID, value any) b
 	state.acceptedProposal = id
 	state.acceptedValue = value
 	state.hasAccepted = true
-	return true
+	return true, true
 }
 
 func (s *acceptorState) handleAccepted(slot int) (paxos.ProposalID, any, bool) {
