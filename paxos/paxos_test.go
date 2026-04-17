@@ -13,17 +13,20 @@ func TestSingleValuePaxosChoosesValue(t *testing.T) {
 	}
 	learner := &Learner{}
 	proposer := NewProposer("p1")
+	t.Logf("created proposer %q with %d acceptors", proposer.NodeID, len(acceptors))
 
 	id, value, ok := proposer.Run(acceptors, learner, "set x=1")
 	if !ok {
 		t.Fatalf("proposal %v should succeed", id)
 	}
+	t.Logf("proposal %s chose value %v", id, value)
 	if value != "set x=1" {
 		t.Fatalf("unexpected chosen value: %v", value)
 	}
 	if !learner.Chosen || learner.ChosenValue != "set x=1" {
 		t.Fatalf("learner state not updated: %+v", learner)
 	}
+	t.Logf("learner recorded chosen proposal=%s value=%v", learner.ChosenProposal, learner.ChosenValue)
 }
 
 // TestPaxosPreservesPreviouslyAcceptedValue verifies the Paxos safety rule:
@@ -36,18 +39,23 @@ func TestPaxosPreservesPreviouslyAcceptedValue(t *testing.T) {
 		{ID: "a2"},
 		{ID: "a3"},
 	}
+	t.Logf("created acceptor set with %d members", len(acceptors))
 
 	first := NewProposer("p1")
 	learner := &Learner{}
-	if _, _, ok := first.Run(acceptors, learner, "v1"); !ok {
+	firstID, firstValue, ok := first.Run(acceptors, learner, "v1")
+	if !ok {
 		t.Fatal("first proposal should succeed")
 	}
+	t.Logf("first proposer %q chose proposal=%s value=%v", first.NodeID, firstID, firstValue)
 
 	second := NewProposer("p2")
-	_, value, ok := second.Run(acceptors, &Learner{}, "v2")
+	t.Logf("second proposer %q now tries to propose a different value", second.NodeID)
+	secondID, value, ok := second.Run(acceptors, &Learner{}, "v2")
 	if !ok {
 		t.Fatal("second proposal should succeed")
 	}
+	t.Logf("second proposer completed proposal=%s and observed chosen value=%v", secondID, value)
 	if value != "v1" {
 		t.Fatalf("expected previously accepted value to win, got %v", value)
 	}
