@@ -48,6 +48,7 @@ type acceptedValue struct {
 	Value    any
 }
 
+// acceptorState is the mutable state owned by one acceptor actor.
 type acceptorState struct {
 	promised   ProposalID
 	hasPromise bool
@@ -56,6 +57,7 @@ type acceptorState struct {
 	hasAccepted bool
 }
 
+// persistedAcceptorState is the on-disk JSON form of acceptorState.
 type persistedAcceptorState struct {
 	Promised    ProposalID    `json:"promised"`
 	HasPromise  bool          `json:"has_promise"`
@@ -63,26 +65,31 @@ type persistedAcceptorState struct {
 	HasAccepted bool          `json:"has_accepted"`
 }
 
+// prepareRequest is the internal actor message for phase 1.
 type prepareRequest struct {
 	id   ProposalID
 	resp chan Promise
 }
 
+// acceptRequest is the internal actor message for phase 2.
 type acceptRequest struct {
 	id    ProposalID
 	value any
 	resp  chan bool
 }
 
+// acceptorStateStore abstracts loading and saving acceptor snapshots.
 type acceptorStateStore interface {
 	Load() (acceptorState, bool, error)
 	Save(acceptorState) error
 }
 
+// fileAcceptorStateStore persists one acceptor snapshot in one JSON file.
 type fileAcceptorStateStore struct {
 	path string
 }
 
+// Load reads the latest persisted acceptor state from disk.
 func (s *fileAcceptorStateStore) Load() (acceptorState, bool, error) {
 	data, err := os.ReadFile(s.path)
 	if err != nil {
@@ -104,6 +111,7 @@ func (s *fileAcceptorStateStore) Load() (acceptorState, bool, error) {
 	}, true, nil
 }
 
+// Save writes the current acceptor state to disk.
 func (s *fileAcceptorStateStore) Save(state acceptorState) error {
 	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
 		return err
@@ -184,6 +192,7 @@ func NewPersistentAcceptor(id string, path string) *Acceptor {
 	}
 }
 
+// ensureLoop lazily starts the acceptor goroutine on first use.
 func (a *Acceptor) ensureLoop() {
 	a.startOnce.Do(func() {
 		a.inbox = make(chan any)
@@ -191,6 +200,7 @@ func (a *Acceptor) ensureLoop() {
 	})
 }
 
+// loop serializes all reads and writes to acceptorState.
 func (a *Acceptor) loop() {
 	state := a.loadState()
 	for msg := range a.inbox {
@@ -211,6 +221,7 @@ func (a *Acceptor) loop() {
 	}
 }
 
+// loadState restores persisted state when storage is configured.
 func (a *Acceptor) loadState() acceptorState {
 	if a.store == nil {
 		return acceptorState{}
@@ -225,6 +236,7 @@ func (a *Acceptor) loadState() acceptorState {
 	return state
 }
 
+// saveState persists the current state when storage is configured.
 func (a *Acceptor) saveState(state acceptorState) {
 	if a.store == nil {
 		return
@@ -234,6 +246,7 @@ func (a *Acceptor) saveState(state acceptorState) {
 	}
 }
 
+// handlePrepare applies the phase-1 promise rules to one request.
 func (s *acceptorState) handlePrepare(id ProposalID) (Promise, bool) {
 	if s.hasPromise && s.promised.Greater(id) {
 		return Promise{OK: false, Promised: s.promised}, false
@@ -251,6 +264,7 @@ func (s *acceptorState) handlePrepare(id ProposalID) (Promise, bool) {
 	return resp, true
 }
 
+// handleAccept applies the phase-2 acceptance rules to one request.
 func (s *acceptorState) handleAccept(id ProposalID, value any) (bool, bool) {
 	if s.hasPromise && s.promised.Greater(id) {
 		return false, false
@@ -263,24 +277,28 @@ func (s *acceptorState) handleAccept(id ProposalID, value any) (bool, bool) {
 	return true, true
 }
 
+// learnerState is the mutable state owned by the learner actor.
 type learnerState struct {
 	chosenValue    any
 	chosenProposal ProposalID
 	chosen         bool
 }
 
+// learnRequest is the internal actor message for publishing a chosen value.
 type learnRequest struct {
 	id    ProposalID
 	value any
 	done  chan struct{}
 }
 
+// learnerSnapshot is a point-in-time view of learnerState.
 type learnerSnapshot struct {
 	ChosenValue    any
 	ChosenProposal ProposalID
 	Chosen         bool
 }
 
+// learnerSnapshotRequest asks the learner actor for its current snapshot.
 type learnerSnapshotRequest struct {
 	resp chan learnerSnapshot
 }
@@ -349,6 +367,7 @@ func (l *Learner) Snapshot() (ProposalID, any, bool) {
 	return snapshot.ChosenProposal, snapshot.ChosenValue, snapshot.Chosen
 }
 
+// ensureLoop lazily starts the learner goroutine on first use.
 func (l *Learner) ensureLoop() {
 	l.startOnce.Do(func() {
 		l.inbox = make(chan any)
@@ -356,6 +375,7 @@ func (l *Learner) ensureLoop() {
 	})
 }
 
+// loop serializes all learner updates and snapshot reads.
 func (l *Learner) loop() {
 	state := learnerState{}
 	for msg := range l.inbox {
@@ -440,6 +460,7 @@ func (p *Proposer) RunWithTransport(acceptors []*Acceptor, learner *Learner, tra
 	return lastID, nil, false
 }
 
+// runOnceWithTransport performs one complete Paxos attempt without retries.
 func (p *Proposer) runOnceWithTransport(acceptors []*Acceptor, learner *Learner, transport Transport, proposed any) (ProposalID, any, bool) {
 	id := p.nextProposalID()
 	quorum := len(acceptors)/2 + 1
@@ -498,6 +519,7 @@ func (p *Proposer) runOnceWithTransport(acceptors []*Acceptor, learner *Learner,
 	return id, value, true
 }
 
+// backoffForAttempt computes the delay before the next retry attempt.
 func (p *Proposer) backoffForAttempt(attempt int) time.Duration {
 	backoff := p.Retry.InitialBackoff
 	if backoff <= 0 {
@@ -513,6 +535,7 @@ func (p *Proposer) backoffForAttempt(attempt int) time.Duration {
 	return backoff
 }
 
+// collectPromises gathers phase-1 replies until all arrive or the timeout fires.
 func collectPromises(ch <-chan Promise, total int, timeout time.Duration) []Promise {
 	results := make([]Promise, 0, total)
 	if timeout <= 0 {
@@ -536,6 +559,7 @@ func collectPromises(ch <-chan Promise, total int, timeout time.Duration) []Prom
 	return results
 }
 
+// countAccepted counts successful phase-2 replies up to quorum or timeout.
 func countAccepted(ch <-chan bool, total int, quorum int, timeout time.Duration) int {
 	accepted := 0
 	if timeout <= 0 {
@@ -566,6 +590,7 @@ func countAccepted(ch <-chan bool, total int, quorum int, timeout time.Duration)
 	return accepted
 }
 
+// waitForDone waits for one asynchronous action to finish with timeout protection.
 func waitForDone(done <-chan struct{}, timeout time.Duration) bool {
 	if timeout <= 0 {
 		<-done

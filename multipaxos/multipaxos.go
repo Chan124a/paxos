@@ -80,11 +80,13 @@ type slotState struct {
 	hasAccepted      bool
 }
 
+// prepareRequest is the internal actor message for leader-level phase 1.
 type prepareRequest struct {
 	id   paxos.ProposalID
 	resp chan bool
 }
 
+// acceptRequest is the internal actor message for one slot phase 2 request.
 type acceptRequest struct {
 	slot  int
 	id    paxos.ProposalID
@@ -92,37 +94,45 @@ type acceptRequest struct {
 	resp  chan bool
 }
 
+// acceptedRequest asks an acceptor actor for the accepted state of one slot.
 type acceptedRequest struct {
 	slot int
 	resp chan acceptedResponse
 }
 
+// heartbeatRequest renews the active leader lease on one acceptor.
 type heartbeatRequest struct {
 	id            paxos.ProposalID
 	leaseDuration time.Duration
 	resp          chan bool
 }
 
+// acceptedResponse is the internal reply for acceptedRequest.
 type acceptedResponse struct {
 	proposal paxos.ProposalID
 	value    any
 	ok       bool
 }
 
+// acceptedStateResult is the fan-in result shape used by the leader while
+// collecting accepted slot state from multiple acceptors.
 type acceptedStateResult struct {
 	proposal paxos.ProposalID
 	value    any
 	ok       bool
 }
 
+// acceptorState is the mutable state owned by one Multi-Paxos acceptor actor.
 type acceptorState struct {
 	slots map[int]*slotState
 }
 
+// persistedAcceptorState is the on-disk JSON form of acceptorState.
 type persistedAcceptorState struct {
 	Slots map[int]persistedSlotState `json:"slots"`
 }
 
+// persistedSlotState is the JSON form of one slotState bucket.
 type persistedSlotState struct {
 	Promised         paxos.ProposalID `json:"promised"`
 	HasPromise       bool             `json:"has_promise"`
@@ -132,15 +142,18 @@ type persistedSlotState struct {
 	HasAccepted      bool             `json:"has_accepted"`
 }
 
+// acceptorStateStore abstracts loading and saving acceptor snapshots.
 type acceptorStateStore interface {
 	Load() (persistedAcceptorState, bool, error)
 	Save(persistedAcceptorState) error
 }
 
+// fileAcceptorStateStore persists one acceptor snapshot in one JSON file.
 type fileAcceptorStateStore struct {
 	path string
 }
 
+// Load reads the latest persisted acceptor snapshot from disk.
 func (s *fileAcceptorStateStore) Load() (persistedAcceptorState, bool, error) {
 	data, err := os.ReadFile(s.path)
 	if err != nil {
@@ -157,6 +170,7 @@ func (s *fileAcceptorStateStore) Load() (persistedAcceptorState, bool, error) {
 	return state, true, nil
 }
 
+// Save writes the current acceptor snapshot to disk.
 func (s *fileAcceptorStateStore) Save(state persistedAcceptorState) error {
 	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
 		return err
@@ -247,6 +261,7 @@ func (a *Acceptor) Heartbeat(id paxos.ProposalID, leaseDuration time.Duration) b
 	return <-resp
 }
 
+// ensureLoop lazily starts the acceptor goroutine on first use.
 func (a *Acceptor) ensureLoop() {
 	a.startOnce.Do(func() {
 		a.inbox = make(chan any)
@@ -254,6 +269,7 @@ func (a *Acceptor) ensureLoop() {
 	})
 }
 
+// loop serializes all per-slot acceptor state transitions.
 func (a *Acceptor) loop() {
 	state := a.loadState()
 	for msg := range a.inbox {
@@ -283,6 +299,7 @@ func (a *Acceptor) loop() {
 	}
 }
 
+// loadState restores persisted slot state when storage is configured.
 func (a *Acceptor) loadState() acceptorState {
 	if a.store == nil {
 		return acceptorState{slots: make(map[int]*slotState)}
@@ -308,6 +325,7 @@ func (a *Acceptor) loadState() acceptorState {
 	return acceptorState{slots: slots}
 }
 
+// saveState persists the current slot state when storage is configured.
 func (a *Acceptor) saveState(state acceptorState) {
 	if a.store == nil {
 		return
@@ -328,6 +346,7 @@ func (a *Acceptor) saveState(state acceptorState) {
 	}
 }
 
+// handlePrepare applies the leader-level phase-1 rules.
 func (s *acceptorState) handlePrepare(id paxos.ProposalID) (bool, bool) {
 	meta := s.slot(0)
 	if meta.hasPromise && meta.leaseUntil.After(time.Now()) && !meta.promised.Equal(id) {
@@ -342,6 +361,7 @@ func (s *acceptorState) handlePrepare(id paxos.ProposalID) (bool, bool) {
 	return true, true
 }
 
+// handleAccept applies the phase-2 rules for one log slot.
 func (s *acceptorState) handleAccept(slot int, id paxos.ProposalID, value any) (bool, bool) {
 	meta := s.slot(0)
 	if meta.hasPromise && meta.promised.Greater(id) {
@@ -363,6 +383,7 @@ func (s *acceptorState) handleAccept(slot int, id paxos.ProposalID, value any) (
 	return true, true
 }
 
+// handleAccepted returns the accepted state currently recorded for one slot.
 func (s *acceptorState) handleAccepted(slot int) (paxos.ProposalID, any, bool) {
 	state := s.slot(slot)
 	if !state.hasAccepted {
@@ -371,6 +392,7 @@ func (s *acceptorState) handleAccepted(slot int) (paxos.ProposalID, any, bool) {
 	return state.acceptedProposal, state.acceptedValue, true
 }
 
+// handleHeartbeat renews the lease for the currently active leader proposal.
 func (s *acceptorState) handleHeartbeat(id paxos.ProposalID, leaseDuration time.Duration) (bool, bool) {
 	meta := s.slot(0)
 	if !meta.hasPromise || !meta.promised.Equal(id) {
@@ -380,6 +402,7 @@ func (s *acceptorState) handleHeartbeat(id paxos.ProposalID, leaseDuration time.
 	return true, true
 }
 
+// learnRequest is the internal actor message for recording one chosen entry.
 type learnRequest struct {
 	slot     int
 	proposal paxos.ProposalID
@@ -387,43 +410,52 @@ type learnRequest struct {
 	done     chan struct{}
 }
 
+// addReplicaRequest registers a replica and asks for historical log replay.
 type addReplicaRequest struct {
 	replica *Replica
 	done    chan struct{}
 }
 
+// logRequest asks the cluster actor for a sorted log snapshot.
 type logRequest struct {
 	resp chan []Entry
 }
 
+// getEntryRequest asks the cluster actor for one chosen slot.
 type getEntryRequest struct {
 	slot int
 	resp chan getEntryResponse
 }
 
+// getEntryResponse is the internal reply for getEntryRequest.
 type getEntryResponse struct {
 	entry Entry
 	ok    bool
 }
 
+// clusterState is the mutable state owned by the cluster actor.
 type clusterState struct {
 	log      map[int]Entry
 	replicas []*Replica
 }
 
+// persistedClusterState is the on-disk JSON form of clusterState.
 type persistedClusterState struct {
 	Log map[int]Entry `json:"log"`
 }
 
+// clusterStateStore abstracts loading and saving chosen-log snapshots.
 type clusterStateStore interface {
 	Load() (persistedClusterState, bool, error)
 	Save(persistedClusterState) error
 }
 
+// fileClusterStateStore persists one cluster log snapshot in JSON form.
 type fileClusterStateStore struct {
 	path string
 }
 
+// Load reads the latest persisted chosen-log snapshot from disk.
 func (s *fileClusterStateStore) Load() (persistedClusterState, bool, error) {
 	data, err := os.ReadFile(s.path)
 	if err != nil {
@@ -440,6 +472,7 @@ func (s *fileClusterStateStore) Load() (persistedClusterState, bool, error) {
 	return state, true, nil
 }
 
+// Save writes the current chosen-log snapshot to disk.
 func (s *fileClusterStateStore) Save(state persistedClusterState) error {
 	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
 		return err
@@ -571,6 +604,7 @@ func (c *Cluster) Log() []Entry {
 	return <-resp
 }
 
+// getEntry returns one chosen entry for the requested slot, if present.
 func (c *Cluster) getEntry(slot int) (Entry, bool) {
 	c.ensureLoop()
 	resp := make(chan getEntryResponse, 1)
@@ -579,6 +613,7 @@ func (c *Cluster) getEntry(slot int) (Entry, bool) {
 	return result.entry, result.ok
 }
 
+// ensureLoop lazily starts the cluster goroutine on first use.
 func (c *Cluster) ensureLoop() {
 	c.startOnce.Do(func() {
 		c.inbox = make(chan any)
@@ -586,6 +621,7 @@ func (c *Cluster) ensureLoop() {
 	})
 }
 
+// loop serializes chosen-log updates and replica registrations.
 func (c *Cluster) loop() {
 	state := c.loadState()
 	for msg := range c.inbox {
@@ -616,6 +652,7 @@ func (c *Cluster) loop() {
 	}
 }
 
+// loadState restores the chosen log when persistence is configured.
 func (c *Cluster) loadState() clusterState {
 	if c.store == nil {
 		return clusterState{log: make(map[int]Entry)}
@@ -630,6 +667,7 @@ func (c *Cluster) loadState() clusterState {
 	return clusterState{log: persisted.Log}
 }
 
+// saveState persists the chosen log when persistence is configured.
 func (c *Cluster) saveState(state clusterState) {
 	if c.store == nil {
 		return
@@ -643,6 +681,7 @@ func (c *Cluster) saveState(state clusterState) {
 	}
 }
 
+// snapshot returns the current chosen log ordered by slot number.
 func (s *clusterState) snapshot() []Entry {
 	entries := make([]Entry, 0, len(s.log))
 	for _, entry := range s.log {
@@ -839,6 +878,7 @@ func (l *Leader) FillGapWithTransport(cluster *Cluster, transport Transport, slo
 	return l.ProposeWithTransport(cluster, transport, slot, NoOpCommand)
 }
 
+// prepareOnce performs one leader-level phase-1 round without retries.
 func (l *Leader) prepareOnce(cluster *Cluster, transport Transport) bool {
 	id := l.nextProposal()
 	respCh := make(chan bool, len(cluster.Acceptors))
@@ -857,6 +897,7 @@ func (l *Leader) prepareOnce(cluster *Cluster, transport Transport) bool {
 	return true
 }
 
+// proposeOnce performs one slot proposal attempt without retries.
 func (l *Leader) proposeOnce(cluster *Cluster, transport Transport, slot int, command any) (Entry, bool) {
 	if !l.IsLeaseActive() {
 		l.clearLease()
@@ -926,6 +967,7 @@ func (l *Leader) proposeOnce(cluster *Cluster, transport Transport, slot int, co
 	return entryResults[0].entry, entryResults[0].ok
 }
 
+// setActiveProposal records the proposal that won the latest prepare round.
 func (l *Leader) setActiveProposal(id paxos.ProposalID) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -933,12 +975,14 @@ func (l *Leader) setActiveProposal(id paxos.ProposalID) {
 	l.Prepared = true
 }
 
+// currentProposal returns the leader's currently active proposal.
 func (l *Leader) currentProposal() paxos.ProposalID {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.ActiveProposal
 }
 
+// extendLease pushes the local lease expiry forward after prepare or heartbeat.
 func (l *Leader) extendLease(duration time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -946,24 +990,28 @@ func (l *Leader) extendLease(duration time.Duration) {
 	l.Prepared = true
 }
 
+// clearLease invalidates the local prepared/lease state.
 func (l *Leader) clearLease() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.Prepared = false
 }
 
+// isPrepared reports whether the leader currently considers itself active.
 func (l *Leader) isPrepared() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.Prepared
 }
 
+// leaseState returns the current proposal plus the configured lease duration.
 func (l *Leader) leaseState() (paxos.ProposalID, time.Duration, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.ActiveProposal, l.Lease.LeaseDuration, l.Prepared
 }
 
+// backoffForAttempt computes the delay before the next retry attempt.
 func (l *Leader) backoffForAttempt(attempt int) time.Duration {
 	backoff := l.Retry.InitialBackoff
 	if backoff <= 0 {
@@ -979,6 +1027,7 @@ func (l *Leader) backoffForAttempt(attempt int) time.Duration {
 	return backoff
 }
 
+// countBoolResponses counts successful boolean replies up to quorum or timeout.
 func countBoolResponses(ch <-chan bool, total int, quorum int, timeout time.Duration) int {
 	accepted := 0
 	if timeout <= 0 {
@@ -1009,6 +1058,7 @@ func countBoolResponses(ch <-chan bool, total int, quorum int, timeout time.Dura
 	return accepted
 }
 
+// collectAccepted gathers accepted-state responses until all arrive or timeout.
 func collectAccepted(ch <-chan acceptedStateResult, total int, timeout time.Duration) []acceptedStateResult {
 	results := make([]acceptedStateResult, 0, total)
 	if timeout <= 0 {
@@ -1032,6 +1082,7 @@ func collectAccepted(ch <-chan acceptedStateResult, total int, timeout time.Dura
 	return results
 }
 
+// collectEntryResponses gathers chosen-entry lookup results until timeout.
 func collectEntryResponses(ch <-chan getEntryResponse, total int, timeout time.Duration) []getEntryResponse {
 	results := make([]getEntryResponse, 0, total)
 	if timeout <= 0 {
@@ -1055,6 +1106,7 @@ func collectEntryResponses(ch <-chan getEntryResponse, total int, timeout time.D
 	return results
 }
 
+// waitForDone waits for one asynchronous action to finish with timeout protection.
 func waitForDone(done <-chan struct{}, timeout time.Duration) bool {
 	if timeout <= 0 {
 		<-done
@@ -1070,40 +1122,48 @@ func waitForDone(done <-chan struct{}, timeout time.Duration) bool {
 	}
 }
 
+// replicaLearnRequest is the internal actor message for one learned entry.
 type replicaLearnRequest struct {
 	entry Entry
 	done  chan struct{}
 }
 
+// replicaSnapshot is a point-in-time view of replica progress.
 type replicaSnapshot struct {
 	CommitIndex int
 	Applied     []AppliedCommand
 }
 
+// replicaSnapshotRequest asks the replica actor for its current snapshot.
 type replicaSnapshotRequest struct {
 	resp chan replicaSnapshot
 }
 
+// replicaState is the mutable state owned by one replica actor.
 type replicaState struct {
 	learned     map[int]Entry
 	commitIndex int
 }
 
+// persistedReplicaState is the on-disk JSON form of replicaState.
 type persistedReplicaState struct {
 	Learned     map[int]Entry    `json:"learned"`
 	CommitIndex int              `json:"commit_index"`
 	Applied     []AppliedCommand `json:"applied"`
 }
 
+// replicaStateStore abstracts loading and saving replica snapshots.
 type replicaStateStore interface {
 	Load() (persistedReplicaState, bool, error)
 	Save(persistedReplicaState) error
 }
 
+// fileReplicaStateStore persists one replica snapshot in one JSON file.
 type fileReplicaStateStore struct {
 	path string
 }
 
+// Load reads the latest persisted replica snapshot from disk.
 func (s *fileReplicaStateStore) Load() (persistedReplicaState, bool, error) {
 	data, err := os.ReadFile(s.path)
 	if err != nil {
@@ -1120,6 +1180,7 @@ func (s *fileReplicaStateStore) Load() (persistedReplicaState, bool, error) {
 	return state, true, nil
 }
 
+// Save writes the current replica snapshot to disk.
 func (s *fileReplicaStateStore) Save(state persistedReplicaState) error {
 	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
 		return err
@@ -1175,6 +1236,7 @@ func (r *Replica) Snapshot() (int, []AppliedCommand) {
 	return snapshot.CommitIndex, snapshot.Applied
 }
 
+// ensureLoop lazily starts the replica goroutine on first use.
 func (r *Replica) ensureLoop() {
 	r.startOnce.Do(func() {
 		r.inbox = make(chan any)
@@ -1182,6 +1244,7 @@ func (r *Replica) ensureLoop() {
 	})
 }
 
+// loop serializes learned-entry delivery and snapshot reads.
 func (r *Replica) loop() {
 	state := r.loadState()
 	for msg := range r.inbox {
@@ -1202,6 +1265,7 @@ func (r *Replica) loop() {
 	}
 }
 
+// loadState restores learned entries and apply progress when persistence is configured.
 func (r *Replica) loadState() replicaState {
 	if r.store == nil {
 		return replicaState{
@@ -1229,6 +1293,7 @@ func (r *Replica) loadState() replicaState {
 	}
 }
 
+// saveState persists learned entries and apply progress when configured.
 func (r *Replica) saveState(state replicaState) {
 	if r.store == nil {
 		return
@@ -1247,6 +1312,7 @@ func (r *Replica) saveState(state replicaState) {
 	}
 }
 
+// applyReady advances the state machine while the next contiguous slot exists.
 func (s *replicaState) applyReady(stateMachine StateMachine) {
 	for {
 		nextSlot := s.commitIndex + 1
@@ -1261,6 +1327,7 @@ func (s *replicaState) applyReady(stateMachine StateMachine) {
 	}
 }
 
+// snapshotApplied extracts applied command history from state machines that expose it.
 func snapshotApplied(stateMachine StateMachine) []AppliedCommand {
 	switch sm := stateMachine.(type) {
 	case interface{ Applied() []AppliedCommand }:
@@ -1270,6 +1337,7 @@ func snapshotApplied(stateMachine StateMachine) []AppliedCommand {
 	}
 }
 
+// restoreApplied pushes persisted apply history back into state machines that support it.
 func restoreApplied(stateMachine StateMachine, applied []AppliedCommand) {
 	switch sm := stateMachine.(type) {
 	case interface{ Restore([]AppliedCommand) }:

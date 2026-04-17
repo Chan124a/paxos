@@ -139,6 +139,7 @@ func (n *Network) DisableReordering() {
 	n.reorderSkew = 0
 }
 
+// loop routes queued packets by scheduling their delayed delivery callbacks.
 func (n *Network) loop() {
 	for pkt := range n.inbox {
 		go func(pkt packet) {
@@ -150,24 +151,28 @@ func (n *Network) loop() {
 	}
 }
 
+// ensureDelayMap allocates the directed-link delay map for one source node.
 func (n *Network) ensureDelayMap(src string) {
 	if _, ok := n.linkDelay[src]; !ok {
 		n.linkDelay[src] = make(map[string]time.Duration)
 	}
 }
 
+// ensureDropMap allocates the directed-link drop map for one source node.
 func (n *Network) ensureDropMap(src string) {
 	if _, ok := n.dropLink[src]; !ok {
 		n.dropLink[src] = make(map[string]bool)
 	}
 }
 
+// ensurePartitionMap allocates the directed-link partition map for one source node.
 func (n *Network) ensurePartitionMap(src string) {
 	if _, ok := n.partition[src]; !ok {
 		n.partition[src] = make(map[string]bool)
 	}
 }
 
+// linkDelayValue returns the extra fixed delay configured for one directed link.
 func (n *Network) linkDelayValue(src string, dst string) time.Duration {
 	if links, ok := n.linkDelay[src]; ok {
 		return links[dst]
@@ -175,6 +180,7 @@ func (n *Network) linkDelayValue(src string, dst string) time.Duration {
 	return 0
 }
 
+// linkDropped reports whether packets on one directed link should be dropped.
 func (n *Network) linkDropped(src string, dst string) bool {
 	if links, ok := n.dropLink[src]; ok {
 		return links[dst]
@@ -182,6 +188,7 @@ func (n *Network) linkDropped(src string, dst string) bool {
 	return false
 }
 
+// linkBlocked reports whether one directed link is currently partitioned.
 func (n *Network) linkBlocked(src string, dst string) bool {
 	if links, ok := n.partition[src]; ok {
 		return links[dst]
