@@ -305,3 +305,113 @@ func TestReplicaWaitsForMissingLowerSlotBeforeApply(t *testing.T) {
 		t.Fatalf("expected slot order [1,2], got %+v", applied)
 	}
 }
+
+func TestMultiPaxosContinuesUnderMinorityNetworkPartition(t *testing.T) {
+	cluster := NewCluster("a1", "a2", "a3", "a4", "a5")
+	stateMachine := &SliceStateMachine{}
+	replica := NewReplica("r1", stateMachine)
+	cluster.AddReplica(replica)
+
+	leader := NewLeader("leader-1")
+	transport := NewFaultInjectingTransport()
+	transport.DisconnectAcceptor("a4")
+	transport.DisconnectAcceptor("a5")
+
+	entry1, ok := leader.ProposeWithTransport(cluster, transport, 1, "set x=1")
+	if !ok {
+		t.Fatal("slot 1 should still succeed with a reachable majority")
+	}
+	entry2, ok := leader.ProposeWithTransport(cluster, transport, 2, "set y=2")
+	if !ok {
+		t.Fatal("slot 2 should still succeed with a reachable majority")
+	}
+
+	commitIndex, applied := replica.Snapshot()
+	t.Logf("entries under minority partition: %+v %+v", entry1, entry2)
+	t.Logf("replica applied under minority partition: %+v", applied)
+	if commitIndex != 2 {
+		t.Fatalf("expected commit index 2, got %d", commitIndex)
+	}
+	if len(applied) != 2 {
+		t.Fatalf("expected 2 applied commands, got %d", len(applied))
+	}
+}
+
+func TestMultiPaxosRecoversAfterAcceptorRestart(t *testing.T) {
+	dir := t.TempDir()
+	a1 := NewPersistentAcceptor("a1", filepath.Join(dir, "a1.json"))
+	a2 := NewPersistentAcceptor("a2", filepath.Join(dir, "a2.json"))
+	a3 := NewPersistentAcceptor("a3", filepath.Join(dir, "a3.json"))
+
+	cluster := &Cluster{Acceptors: []*Acceptor{a1, a2, a3}}
+	stateMachine := &SliceStateMachine{}
+	replica := NewReplica("r1", stateMachine)
+	cluster.AddReplica(replica)
+
+	leader1 := NewLeader("leader-1")
+	entry1, ok := leader1.Propose(cluster, 1, "cmd-1")
+	if !ok {
+		t.Fatal("first proposal should succeed before restart")
+	}
+
+	cluster.Acceptors[0] = NewPersistentAcceptor("a1", filepath.Join(dir, "a1.json"))
+	cluster.Acceptors[1] = NewPersistentAcceptor("a2", filepath.Join(dir, "a2.json"))
+	cluster.Acceptors[2] = NewPersistentAcceptor("a3", filepath.Join(dir, "a3.json"))
+
+	leader2 := NewLeader("leader-2")
+	entry1Recovered, ok := leader2.Propose(cluster, 1, "cmd-overwrite")
+	if !ok {
+		t.Fatal("recovery proposal for slot 1 should succeed after restart")
+	}
+	if entry1Recovered.Command != "cmd-1" {
+		t.Fatalf("expected slot 1 value to remain cmd-1 after restart, got %v", entry1Recovered.Command)
+	}
+
+	entry2, ok := leader2.Propose(cluster, 2, "cmd-2")
+	if !ok {
+		t.Fatal("new proposal after restart should succeed")
+	}
+
+	commitIndex, applied := replica.Snapshot()
+	t.Logf("pre-restart entry: %+v", entry1)
+	t.Logf("post-restart recovered slot 1: %+v", entry1Recovered)
+	t.Logf("post-restart new slot 2: %+v", entry2)
+	t.Logf("replica applied after restart: %+v", applied)
+	if commitIndex != 2 {
+		t.Fatalf("expected commit index 2 after restart, got %d", commitIndex)
+	}
+	if len(applied) != 2 || applied[0].Command != "cmd-1" || applied[1].Command != "cmd-2" {
+		t.Fatalf("unexpected applied commands after restart: %+v", applied)
+	}
+}
+
+func TestReplicaRecoversHistoricalLogOnLateJoin(t *testing.T) {
+	cluster := NewCluster("a1", "a2", "a3")
+	leader := NewLeader("leader-1")
+
+	entry1, ok := leader.Propose(cluster, 1, "set x=1")
+	if !ok {
+		t.Fatal("slot 1 proposal should succeed")
+	}
+	entry2, ok := leader.Propose(cluster, 2, "set y=2")
+	if !ok {
+		t.Fatal("slot 2 proposal should succeed")
+	}
+
+	stateMachine := &SliceStateMachine{}
+	lateReplica := NewReplica("late-r1", stateMachine)
+	cluster.AddReplica(lateReplica)
+
+	commitIndex, applied := lateReplica.Snapshot()
+	t.Logf("existing cluster log before late join: %+v %+v", entry1, entry2)
+	t.Logf("late replica recovered applied history: %+v", applied)
+	if commitIndex != 2 {
+		t.Fatalf("expected late replica commit index 2, got %d", commitIndex)
+	}
+	if len(applied) != 2 {
+		t.Fatalf("expected late replica to recover 2 commands, got %d", len(applied))
+	}
+	if applied[0].Slot != 1 || applied[1].Slot != 2 {
+		t.Fatalf("expected recovered slot order [1,2], got %+v", applied)
+	}
+}
